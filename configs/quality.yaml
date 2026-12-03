@@ -1,5 +1,5 @@
 # Gate thresholds (spec 04, GATE-01). Set on 2026-11-23 from real validation numbers
-# chosen from validation results. Validation only - never test.
+# (reports/progress.md, Day 2); approved by the user. Validation only - never test.
 quality:
   recommendation:
     primary_metric: rec/val/ndcg_at_10

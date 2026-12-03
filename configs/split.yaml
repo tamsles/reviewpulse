@@ -1,4 +1,4 @@
-# Decided by T01 data spike.
+# Decided by T01 data spike (reports/data-spike.md); approved 2026-11-23.
 # valid ~10.4%, test ~10.8% of interactions; all records end before test_end.
 temporal_split:
   timezone: UTC

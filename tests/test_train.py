@@ -31,23 +31,23 @@ def _setup_home(home: Path, source_dict: dict) -> None:
 @pytest.fixture(scope="module")
 def trained(tmp_path_factory):
     """prepare -> split -> train Pop -> train BPR once for the whole module."""
-    mp = pytest.MonkeyPatch()
     home = tmp_path_factory.mktemp("home")
     source = yaml.safe_load((FIXTURES / "source.yaml").read_text(encoding="utf-8"))
     _setup_home(home, source)
-    mp.setenv("RP_HOME", str(home))
-    mp.setenv("RP_USER_KEY", FAKE_KEY)
-    mp.setenv("MLFLOW_TRACKING_URI", f"sqlite:///{(home / 'mlflow.db').as_posix()}")
-    mp.setenv("RP_MLRUNS_DIR", str(home / "mlruns"))
-    assert cli.main(["data", "prepare", "--source", "configs/source.yaml"]) == 0
-    assert cli.main(["data", "split", "--split", "configs/split.yaml"]) == 0
+    # The context manager calls mp.undo() automatically, even if setup fails.
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("RP_HOME", str(home))
+        mp.setenv("RP_USER_KEY", FAKE_KEY)
+        mp.setenv("MLFLOW_TRACKING_URI", f"sqlite:///{(home / 'mlflow.db').as_posix()}")
+        mp.setenv("RP_MLRUNS_DIR", str(home / "mlruns"))
+        assert cli.main(["data", "prepare", "--source", "configs/source.yaml"]) == 0
+        assert cli.main(["data", "split", "--split", "configs/split.yaml"]) == 0
 
-    from reviewpulse.train import train
+        from reviewpulse.train import train
 
-    pop = train("Pop", "configs/split.yaml", "configs/train.yaml")
-    bpr = train("BPR", "configs/split.yaml", "configs/train.yaml")
-    yield {"home": home, "pop": pop, "bpr": bpr}
-    mp.undo()
+        pop = train("Pop", "configs/split.yaml", "configs/train.yaml")
+        bpr = train("BPR", "configs/split.yaml", "configs/train.yaml")
+        yield {"home": home, "pop": pop, "bpr": bpr}
 
 
 def _run(run_id):

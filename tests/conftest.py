@@ -1,8 +1,13 @@
 import json
+import os
+from dataclasses import replace
 from pathlib import Path
 
-import pytest
-import yaml
+# before anything imports mlflow: tests stay offline (C-11)
+os.environ["MLFLOW_DISABLE_TELEMETRY"] = "true"
+
+import pytest  # noqa: E402
+import yaml  # noqa: E402
 
 FIXTURES = Path(__file__).parent / "fixtures"
 FIXTURE_JSONL = FIXTURES / "synthetic_reviews.jsonl"
@@ -40,20 +45,23 @@ def make_source(tmp_path, source_dict):
 SPLIT_YAML = FIXTURES / "split.yaml"
 
 
+def prepare_into(source, base: Path, **split_overrides) -> dict:
+    """Run prepare with the synthetic split config, writing to base/split."""
+    from reviewpulse.data.prepare import prepare
+    from reviewpulse.data.split import load_split_config
+
+    cfg = replace(load_split_config(SPLIT_YAML), split_dir=str(base / "split"), **split_overrides)
+    return prepare(source, cfg)
+
+
 @pytest.fixture
 def golden(tmp_path, make_source):
-    """Run the real prepare + split pipeline on the synthetic fixture."""
-    import pandas as pd
+    """Run the real prepare step on the synthetic fixture."""
+    from reviewpulse.data.split import read_window
 
-    from reviewpulse.data.prepare import prepare
-    from reviewpulse.data.split import load_split_config, split
-
-    prepare(make_source(read_fixture_rows()), out_dir=tmp_path / "processed")
-    cfg = load_split_config(SPLIT_YAML)
-    manifest = split(cfg, tmp_path / "processed", tmp_path / "split")
-    windows = ("train", "valid", "test")
-    frames = {n: pd.read_parquet(tmp_path / "split" / f"{n}.parquet") for n in windows}
-    return {"frames": frames, "manifest": manifest, "protocol": cfg.evaluation, "dir": tmp_path}
+    manifest = prepare_into(make_source(read_fixture_rows()), tmp_path)
+    frames = {n: read_window(tmp_path / "split", n) for n in ("train", "valid", "test")}
+    return {"frames": frames, "protocol": manifest["evaluation"], "dir": tmp_path}
 
 
 def short(item_ids):
@@ -65,16 +73,11 @@ FAKE_KEY = "test-only-secret-0123456789abcdef"
 OTHER_KEY = "another-test-secret-fedcba9876543210"
 
 
-@pytest.fixture(scope="session")
-def trained_home(tmp_path_factory):
-    """Session-wide home with prepare -> split -> train Pop and BPR (2 epochs) done."""
+def make_home(home: Path) -> Path:
+    """An RP_HOME with the synthetic inputs and the real quality/runtime configs."""
     import shutil
 
-    from reviewpulse import cli
-    from reviewpulse.train import train
-
-    home = tmp_path_factory.mktemp("trained")
-    (home / "configs").mkdir()
+    (home / "configs").mkdir(parents=True)
     shutil.copy(FIXTURE_JSONL, home / "raw.jsonl")
     src = yaml.safe_load((FIXTURES / "source.yaml").read_text(encoding="utf-8"))
     src["source"]["raw_path"] = "raw.jsonl"
@@ -83,27 +86,41 @@ def trained_home(tmp_path_factory):
         shutil.copy(FIXTURES / name, home / "configs" / name)
     for name in ("quality.yaml", "runtime.yaml"):
         shutil.copy(Path(__file__).parents[1] / "configs" / name, home / "configs")
-    from reviewpulse import tracking
+    return home
 
-    mp = pytest.MonkeyPatch()
-    for k, v in _home_env(home).items():
-        mp.setenv(k, v)
-    mp.setattr(tracking, "git_info", _clean_git)
-    try:
-        assert cli.main(["data", "prepare", "--source", "configs/source.yaml"]) == 0
-        assert cli.main(["data", "split", "--split", "configs/split.yaml"]) == 0
-        (pop,) = train("Pop", "configs/split.yaml", "configs/train.yaml")
-        (bpr,) = train("BPR", "configs/split.yaml", "configs/train.yaml")
-    finally:
-        mp.undo()
-    return {"home": home, "pop_run": pop["run_id"], "bpr_run": bpr["run_id"]}
+
+def train_run(home: Path, kind: str) -> str:
+    """Train one default config and return its run id."""
+    from reviewpulse.train import load_train_settings, train
+
+    settings = load_train_settings(home / "configs" / "train.yaml")
+    (run_id,) = train(kind, home / "data" / "split", settings)
+    return run_id
+
+
+@pytest.fixture(scope="session")
+def trained_home(tmp_path_factory):
+    """Session-wide home with prepare -> train Pop and BPR (2 epochs) done."""
+    from reviewpulse import cli, tracking
+
+    home = make_home(tmp_path_factory.mktemp("trained") / "home")
+    with pytest.MonkeyPatch.context() as mp:
+        for k, v in home_vars(home).items():
+            mp.setenv(k, v)
+        mp.setattr(tracking, "git_info", _clean_git)
+        assert cli.main(["data", "prepare"]) == 0
+        return {
+            "home": home,
+            "pop_run": train_run(home, "Pop"),
+            "bpr_run": train_run(home, "BPR"),
+        }
 
 
 def _clean_git(cwd=None):
     return {"git_commit": "abc123", "git_dirty": "false"}
 
 
-def _home_env(home: Path) -> dict[str, str]:
+def home_vars(home: Path) -> dict[str, str]:
     return {
         "RP_HOME": str(home),
         "RP_USER_KEY": FAKE_KEY,
@@ -119,9 +136,9 @@ def home_env(trained_home, tmp_path, monkeypatch):
 
     home = tmp_path / "home"
     shutil.copytree(trained_home["home"], home)
-    for k, v in _home_env(home).items():
+    for k, v in home_vars(home).items():
         monkeypatch.setenv(k, v)
     from reviewpulse import tracking
 
     monkeypatch.setattr(tracking, "git_info", _clean_git)
-    return {**trained_home, "home": home}
+    return {**trained_home, "home": home, "split_dir": home / "data" / "split"}

@@ -12,13 +12,34 @@ import itertools
 import json
 import sys
 from collections import Counter
+from collections.abc import Iterable
 from pathlib import Path
 
 import pandas as pd
 
-from reviewpulse.data.timeutil import infer_timestamp_unit
-
 POS = 4.0
+# Epoch seconds for 2001-09-09 .. 2286-11-20 have 10 digits; epoch ms have 13.
+DIGITS_TO_UNIT = {10: "s", 13: "ms"}
+
+
+def infer_timestamp_unit(values: Iterable[int]) -> str:
+    """Return "s" or "ms" if every value has the same, unambiguous digit count.
+
+    Only an aid for choosing `timestamp_unit` in source.yaml: prepare requires it.
+    """
+    digit_counts = set()
+    for v in values:
+        if isinstance(v, bool) or not isinstance(v, int) or v <= 0:
+            raise ValueError(f"timestamp must be a positive int, got {v!r}")
+        digit_counts.add(len(str(v)))
+    if not digit_counts:
+        raise ValueError("no timestamps given")
+    if len(digit_counts) != 1:
+        raise ValueError(f"mixed timestamp digit counts: {sorted(digit_counts)}")
+    (digits,) = digit_counts
+    if digits not in DIGITS_TO_UNIT:
+        raise ValueError(f"ambiguous timestamp digit count: {digits}")
+    return DIGITS_TO_UNIT[digits]
 
 
 def read_head(path: Path, n: int) -> list[dict]:

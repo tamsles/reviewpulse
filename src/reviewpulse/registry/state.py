@@ -1,75 +1,102 @@
-"""SQLite registry schema and read access (spec 04, PROM-01).
+"""Champion registry: one SQLite table with the history of successful switches (PROM-01).
 
-Writes (promote / rollback) live in champion.py; the gate only reads.
+The latest row is the champion. A missing file or an empty table means "nothing
+released yet". Anything else that cannot be read is an error, never an empty champion.
 """
 
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from reviewpulse import paths
+from reviewpulse import ReviewPulseError, paths
+from reviewpulse.io_utils import publish_exclusive, tmp_path
 
-REGISTRY_DB = "state/registry.db"
-SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS champion (
-  id INTEGER PRIMARY KEY CHECK (id = 1),
-  release_id TEXT, version_counter INTEGER NOT NULL,
-  previous_release_id TEXT, promoted_at_utc TEXT, actor TEXT, gate_decision_sha256 TEXT
-);
-INSERT OR IGNORE INTO champion (id, version_counter) VALUES (1, 0);
-CREATE TABLE IF NOT EXISTS promotion_log (
-  id INTEGER PRIMARY KEY AUTOINCREMENT, time_utc TEXT, action TEXT,
-  release_id TEXT, expected_version INTEGER, status TEXT, reason TEXT, actor TEXT,
-  gate_decision_sha256 TEXT  -- extension: lets rollback restore the promotion's gate hash
-);
-"""
-CHAMPION_COLUMNS = (
-    "release_id",
-    "version_counter",
-    "previous_release_id",
-    "promoted_at_utc",
-    "actor",
-    "gate_decision_sha256",
-)
+COLUMNS = ["version_counter", "release_id"]
+SCHEMA_SQL = """CREATE TABLE release_history (
+    version_counter INTEGER PRIMARY KEY,
+    release_id TEXT NOT NULL
+)"""
+
+
+class RegistryError(ReviewPulseError):
+    """Raised when the registry exists but cannot be trusted."""
+
+
+@dataclass(frozen=True)
+class Champion:
+    release_id: str | None
+    version_counter: int
 
 
 def registry_path() -> Path:
-    return paths.resolve(REGISTRY_DB)
+    return paths.resolve("state/registry.db")
 
 
-def connect(db_path: Path | None = None) -> sqlite3.Connection:
-    """Open (and initialise if needed) the registry database."""
-    path = db_path or registry_path()
+def create_registry() -> None:
+    """Create an empty registry unless there is one; readers never see a half-made file."""
+    path = registry_path()
+    if path.exists():
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path, timeout=30, isolation_level=None)  # explicit transactions
-    conn.executescript(SCHEMA_SQL)
-    return conn
-
-
-def connect_ro(db_path: Path | None = None) -> sqlite3.Connection | None:
-    """Read-only connection, or None if the registry does not exist yet (never writes)."""
-    path = db_path or registry_path()
-    if not path.exists():
-        return None
-    return sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=30)
-
-
-def read_champion(db_path: Path | None = None) -> dict[str, Any]:
-    """Champion state as in schemas/champion-state.v1. Missing db = no champion yet."""
-    empty = {"schema_version": "1", **{c: None for c in CHAMPION_COLUMNS}, "version_counter": 0}
-    conn = connect_ro(db_path)
-    if conn is None:
-        return empty
+    tmp = tmp_path(path)
+    conn = sqlite3.connect(tmp)
+    conn.execute(SCHEMA_SQL)
+    conn.close()
     try:
-        row = conn.execute(
-            f"SELECT {', '.join(CHAMPION_COLUMNS)} FROM champion WHERE id = 1"
-        ).fetchone()
-    except sqlite3.OperationalError:
-        return empty
-    finally:
-        conn.close()
-    if row is None:
-        return empty
-    return {"schema_version": "1", **dict(zip(CHAMPION_COLUMNS, row, strict=True))}
+        publish_exclusive(tmp, path)
+    except FileExistsError:
+        pass  # another process created it first
+
+
+@contextmanager
+def open_registry(mode: str = "ro") -> Iterator[sqlite3.Connection]:
+    """Open an existing registry after checking its structure (mode: ro or rw)."""
+    path = registry_path()
+    try:
+        # isolation_level=None: transactions are written out explicitly
+        conn = sqlite3.connect(
+            f"{path.as_uri()}?mode={mode}", uri=True, timeout=30, isolation_level=None
+        )
+        try:
+            info = conn.execute("PRAGMA table_info(release_history)").fetchall()
+            if [column[1] for column in info] != COLUMNS:
+                raise RegistryError(
+                    f"{path} has no valid release_history table (old format or damaged); "
+                    "use a new RP_HOME, or the version that wrote it"
+                )
+            yield conn
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        raise RegistryError(f"cannot use registry {path}: {exc}") from exc
+
+
+def history(limit: int) -> list[dict[str, Any]]:
+    """The most recent successful promotions and rollbacks, newest first."""
+    if not registry_path().exists():
+        return []
+    with open_registry() as conn:
+        rows = conn.execute(
+            "SELECT version_counter, release_id FROM release_history"
+            " ORDER BY version_counter DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    return [dict(zip(COLUMNS, row, strict=True)) for row in rows]
+
+
+def read_champion() -> Champion:
+    latest = history(1)
+    return Champion(**latest[0]) if latest else Champion(None, 0)
+
+
+def was_released(release_id: str) -> bool:
+    if not registry_path().exists():
+        return False
+    with open_registry() as conn:
+        query = "SELECT 1 FROM release_history WHERE release_id = ? LIMIT 1"
+        return conn.execute(query, (release_id,)).fetchone() is not None

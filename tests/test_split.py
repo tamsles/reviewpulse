@@ -1,19 +1,30 @@
+"""Time windows, their manifest and verified reads (TE-T01, TE-T03, task T3)."""
+
 import copy
+import json
+from pathlib import Path
 
 import pandas as pd
 import pytest
 import yaml
 
-from conftest import FIXTURES, read_fixture_rows
+from conftest import SPLIT_YAML, make_home, prepare_into, read_fixture_rows
 from reviewpulse import cli
 from reviewpulse.data.contracts import DataContractError
-from reviewpulse.data.prepare import prepare
-from reviewpulse.data.split import load_split_config, parse_split_config, split
+from reviewpulse.data.split import (
+    WINDOWS,
+    configured_split_dir,
+    load_split_config,
+    parse_split_config,
+    read_window,
+    validation_split_sha256,
+)
 
-SPLIT_YAML = FIXTURES / "split.yaml"
-# 2023-01-01T00:00:00Z / 2023-07-01T00:00:00Z in epoch ms
-TRAIN_END_MS = 1672531200000
-TEST_END_MS = 1688169600000
+# epoch ms
+TRAIN_END_MS = 1672531200000  # 2023-01-01T00:00:00Z
+VALID_END_MS = 1680307200000  # 2023-04-01T00:00:00Z
+TEST_END_MS = 1688169600000  # 2023-07-01T00:00:00Z
+DAY_MS = 86_400_000
 
 
 @pytest.fixture
@@ -21,128 +32,151 @@ def split_dict() -> dict:
     return yaml.safe_load(SPLIT_YAML.read_text(encoding="utf-8"))
 
 
-def _prepare_and_split(make_source, rows, base, name="raw.jsonl"):
-    cfg = make_source(rows, name=name)
-    prepare(cfg, out_dir=base / "processed")
-    manifest = split(load_split_config(SPLIT_YAML), base / "processed", base / "split")
-    return manifest
+def _prepare(make_source, rows, base, name="raw.jsonl"):
+    return prepare_into(make_source(rows, name=name), base)
 
 
 def _row(user, item, rating, ts):
     return {"user_id": user, "parent_asin": item, "rating": rating, "timestamp": ts, "text": "x"}
 
 
+def _flip_first_label(split_dir: Path, name: str) -> None:
+    """Rewrite one window with a single label changed; the manifest stays as it was."""
+    path = split_dir / f"{name}.parquet"
+    df = pd.read_parquet(path)
+    df.loc[0, "is_positive"] = not df.loc[0, "is_positive"]
+    df.to_parquet(path, index=False)
+
+
 # --- happy path -------------------------------------------------------------
 
 
-def test_split_fixture_counts(make_source, tmp_path):
-    m = _prepare_and_split(make_source, read_fixture_rows(), tmp_path)
-    w = m["windows"]
-    assert (w["train"]["interactions"], w["valid"]["interactions"], w["test"]["interactions"]) == (
-        6,
-        3,
-        4,
-    )
-    assert w["train"]["users"] == 3 and w["train"]["items"] == 4
-    assert (w["valid"]["warm_users"], w["valid"]["cold_users"]) == (3, 0)
-    assert (w["test"]["warm_users"], w["test"]["cold_users"]) == (2, 1)  # u4 is cold
-    assert m["dropped_at_or_after_test_end"] == 0
+def test_split_fixture_windows(make_source, tmp_path):
+    m = _prepare(make_source, read_fixture_rows(), tmp_path)
+    assert set(m) == {"train_end", "valid_end", "test_end", "evaluation", "window_sha256"}
     assert m["train_end"] == "2023-01-01T00:00:00Z"
-    assert len(m["split_sha256"]) == 64
-    train = pd.read_parquet(tmp_path / "split" / "train.parquet")
-    assert "source_snapshot_id" not in train.columns
-    assert (train["event_time_utc"] < pd.Timestamp("2023-01-01", tz="UTC")).all()
+    assert set(m["window_sha256"]) == set(WINDOWS)
+    assert {p.name for p in (tmp_path / "split").iterdir()} == {
+        "train.parquet",
+        "valid.parquet",
+        "test.parquet",
+        "manifest.json",
+    }
+    frames = {n: read_window(tmp_path / "split", n) for n in WINDOWS}
+    assert {n: len(f) for n, f in frames.items()} == {"train": 6, "valid": 3, "test": 4}
+    for f in frames.values():
+        assert list(f.columns) == ["user_id", "item_id", "event_time_utc", "is_positive"]
+        assert str(f["event_time_utc"].dtype) == "datetime64[ms, UTC]"
+    # low ratings stay: they are history, not noise
+    assert (~frames["train"]["is_positive"]).sum() == 2
 
 
-def test_split_boundary_is_half_open(make_source, tmp_path):
-    rows = read_fixture_rows() + [_row("synthetic-u5", "synthetic-item-a", 5.0, TRAIN_END_MS)]
-    _prepare_and_split(make_source, rows, tmp_path)
-    train = pd.read_parquet(tmp_path / "split" / "train.parquet")
-    valid = pd.read_parquet(tmp_path / "split" / "valid.parquet")
-    assert "synthetic-u5" not in set(train.user_id)
-    assert "synthetic-u5" in set(valid.user_id)
+def test_split_boundaries_are_half_open(make_source, tmp_path):
+    edges = {"at-train-end": TRAIN_END_MS, "at-valid-end": VALID_END_MS, "at-test-end": TEST_END_MS}
+    rows = read_fixture_rows() + [
+        _row(user, "synthetic-item-a", 5.0, ts) for user, ts in edges.items()
+    ]
+    rows.append(_row("before-train-end", "synthetic-item-a", 5.0, TRAIN_END_MS - 1))
+    _prepare(make_source, rows, tmp_path)
+    users = {n: set(read_window(tmp_path / "split", n)["user_id"]) for n in WINDOWS}
+    where = {u: [n for n in WINDOWS if u in users[n]] for u in [*edges, "before-train-end"]}
+    assert where == {
+        "at-train-end": ["valid"],
+        "at-valid-end": ["test"],
+        "at-test-end": [],  # later records are dropped
+        "before-train-end": ["train"],
+    }
 
 
-def test_split_is_reproducible(make_source, tmp_path):
-    m1 = _prepare_and_split(make_source, read_fixture_rows(), tmp_path / "a")
-    m2 = _prepare_and_split(make_source, read_fixture_rows()[::-1], tmp_path / "b", name="r.jsonl")
-    assert m1["split_sha256"] == m2["split_sha256"]
-    for name in ("train", "valid", "test"):
-        a = (tmp_path / "a" / "split" / f"{name}.parquet").read_bytes()
-        b = (tmp_path / "b" / "split" / f"{name}.parquet").read_bytes()
-        assert a == b
+def test_split_is_reproducible_and_order_independent(make_source, tmp_path):
+    m1 = _prepare(make_source, read_fixture_rows(), tmp_path / "a")
+    m2 = _prepare(make_source, read_fixture_rows()[::-1], tmp_path / "b", name="r.jsonl")
+    assert m1 == m2
 
 
-def test_cli_split(tmp_path, monkeypatch, source_dict):
-    (tmp_path / "raw.jsonl").write_text(
-        (FIXTURES / "synthetic_reviews.jsonl").read_text(encoding="utf-8"), encoding="utf-8"
-    )
-    source_dict["source"]["raw_path"] = "raw.jsonl"
-    (tmp_path / "source.yaml").write_text(yaml.safe_dump(source_dict))
-    (tmp_path / "split.yaml").write_text(SPLIT_YAML.read_text(encoding="utf-8"))
-    monkeypatch.setenv("RP_HOME", str(tmp_path))
-    assert cli.main(["data", "prepare", "--source", "source.yaml"]) == 0
-    assert cli.main(["data", "split", "--split", "split.yaml"]) == 0
-    assert (tmp_path / "data" / "split" / "manifest.json").exists()
+def test_cli_prepare_writes_windows_under_rp_home(tmp_path, monkeypatch, capsys):
+    home = make_home(tmp_path / "home")
+    monkeypatch.setenv("RP_HOME", str(home))
+    assert cli.main(["data", "prepare"]) == 0
+    printed = json.loads(capsys.readouterr().out)
+    assert printed == json.loads((home / "data" / "split" / "manifest.json").read_text())
 
 
-# --- TE-T01: future injection does not change train window -----------------
+# --- TE-T01: future injection does not change the train window --------------
 
 
-@pytest.mark.parametrize(
-    "future_ts",
-    [
-        TEST_END_MS + 86_400_000,  # after test_end: dropped entirely
-        TEST_END_MS - 86_400_000,  # inside the test window
-    ],
-)
+@pytest.mark.parametrize("future_ts", [TEST_END_MS + DAY_MS, TEST_END_MS - DAY_MS])
 def test_te_t01_future_review_does_not_change_train(make_source, tmp_path, future_ts):
     base = read_fixture_rows()
-    m1 = _prepare_and_split(make_source, base, tmp_path / "a")
+    m1 = _prepare(make_source, base, tmp_path / "a")
     # the injected review touches an existing train user and item on purpose
     injected = base + [_row("synthetic-u1", "synthetic-item-d", 5.0, future_ts)]
-    m2 = _prepare_and_split(make_source, injected, tmp_path / "b", name="inj.jsonl")
-
-    a = (tmp_path / "a" / "split" / "train.parquet").read_bytes()
-    b = (tmp_path / "b" / "split" / "train.parquet").read_bytes()
-    assert a == b
-    assert m1["windows"]["train"] == m2["windows"]["train"]
-    # the dataset itself did change, so the lineage hash must differ
-    assert m1["normalized_sha256"] != m2["normalized_sha256"]
-    if future_ts >= TEST_END_MS:
-        assert m2["dropped_at_or_after_test_end"] == 1
-        assert m1["split_sha256"] == m2["split_sha256"]
-    else:
-        assert m2["windows"]["test"]["interactions"] == m1["windows"]["test"]["interactions"] + 1
+    m2 = _prepare(make_source, injected, tmp_path / "b", name="inj.jsonl")
+    sha1, sha2 = m1["window_sha256"], m2["window_sha256"]
+    assert sha1["train"] == sha2["train"] and sha1["valid"] == sha2["valid"]
+    assert validation_split_sha256(m1) == validation_split_sha256(m2)
+    # after test_end the review is dropped; inside the test window it only changes test
+    assert (sha1["test"] == sha2["test"]) == (future_ts >= TEST_END_MS)
 
 
-# --- TE-T03: test-only users are not warm -----------------------------------
+def test_validation_identity_covers_train_valid_and_their_bounds(make_source, tmp_path):
+    m = _prepare(make_source, read_fixture_rows(), tmp_path)
+    base = validation_split_sha256(m)
+    for change in ({"train_end": "x"}, {"valid_end": "x"}):
+        assert validation_split_sha256({**m, **change}) != base
+    for name in ("train", "valid"):
+        shas = {**m["window_sha256"], name: "0" * 64}
+        assert validation_split_sha256({**m, "window_sha256": shas}) != base
 
 
-def test_te_t03_test_only_user_not_warm(make_source, tmp_path):
-    base = read_fixture_rows()
-    m1 = _prepare_and_split(make_source, base, tmp_path / "a")
-    test_ts = TEST_END_MS - 30 * 86_400_000
-    rows = base + [
-        _row("synthetic-u9", "synthetic-item-a", 5.0, test_ts),
-        _row("synthetic-u9", "synthetic-item-b", 4.0, test_ts + 1000),
-    ]
-    m2 = _prepare_and_split(make_source, rows, tmp_path / "b", name="u9.jsonl")
-    t1, t2 = m1["windows"]["test"], m2["windows"]["test"]
-    assert t2["warm_users"] == t1["warm_users"]
-    assert t2["cold_users"] == t1["cold_users"] + 1
-    assert m2["windows"]["train"]["users"] == m1["windows"]["train"]["users"]
+# --- reads are verified and only touch the requested window -----------------
 
 
-def test_te_t03_valid_activity_does_not_make_user_warm_for_test(make_source, tmp_path):
-    # u7 first appears in valid, then in test: still cold for both (warm = before train_end)
-    rows = read_fixture_rows() + [
-        _row("synthetic-u7", "synthetic-item-a", 5.0, TRAIN_END_MS + 86_400_000),
-        _row("synthetic-u7", "synthetic-item-b", 5.0, TEST_END_MS - 86_400_000),
-    ]
-    m = _prepare_and_split(make_source, rows, tmp_path)
-    assert m["windows"]["valid"]["cold_users"] == 1
-    assert m["windows"]["test"]["cold_users"] == 2  # u4 and u7
+@pytest.mark.parametrize("name", WINDOWS)
+def test_flipped_label_is_refused(make_source, tmp_path, name):
+    _prepare(make_source, read_fixture_rows(), tmp_path)
+    _flip_first_label(tmp_path / "split", name)
+    with pytest.raises(DataContractError, match="does not match its manifest"):
+        read_window(tmp_path / "split", name)
+    for other in set(WINDOWS) - {name}:
+        read_window(tmp_path / "split", other)
+
+
+def test_missing_window_and_missing_manifest_are_refused(make_source, tmp_path):
+    with pytest.raises(DataContractError, match="split manifest not found"):
+        read_window(tmp_path / "nothing", "train")
+    _prepare(make_source, read_fixture_rows(), tmp_path)
+    (tmp_path / "split" / "valid.parquet").unlink()
+    with pytest.raises(DataContractError, match="cannot read the valid window"):
+        read_window(tmp_path / "split", "valid")
+
+
+def test_old_format_is_neither_read_nor_overwritten(make_source, tmp_path):
+    split_dir = tmp_path / "split"
+    split_dir.mkdir()
+    old = '{"split_sha256": "%s", "train_end": "2023-01-01T00:00:00Z"}' % ("0" * 64)
+    (split_dir / "manifest.json").write_text(old)
+    (split_dir / "train.parquet").write_bytes(b"old window")
+    with pytest.raises(DataContractError, match="old or unknown format"):
+        read_window(split_dir, "train")
+    with pytest.raises(DataContractError, match="old or unknown format"):
+        _prepare(make_source, read_fixture_rows(), tmp_path)
+    assert (split_dir / "manifest.json").read_text() == old
+    assert (split_dir / "train.parquet").read_bytes() == b"old window"
+
+
+def test_config_must_match_the_prepared_windows(make_source, tmp_path, split_dict):
+    _prepare(make_source, read_fixture_rows(), tmp_path)
+    split_dict["io"] = {"split_dir": str(tmp_path / "split")}
+    assert configured_split_dir(parse_split_config(split_dict)) == tmp_path / "split"
+    for section, key, value in [
+        ("temporal_split", "train_end", "2022-12-01T00:00:00Z"),
+        ("evaluation", "cold_start_report", "none"),
+    ]:
+        changed = copy.deepcopy(split_dict)
+        changed[section][key] = value
+        with pytest.raises(DataContractError, match="re-run"):
+            configured_split_dir(parse_split_config(changed))
 
 
 # --- failure paths ----------------------------------------------------------
@@ -167,15 +201,13 @@ def test_split_config_rejects_bad_boundaries(split_dict, patch):
         parse_split_config(d)
 
 
-def test_split_requires_prepared_data(tmp_path):
-    with pytest.raises(DataContractError, match="manifest not found"):
-        split(load_split_config(SPLIT_YAML), tmp_path / "missing", tmp_path / "split")
+def test_empty_train_window_is_refused_before_writing(make_source, tmp_path):
+    early = pd.Timestamp("2000-01-01", tz="UTC")
+    with pytest.raises(DataContractError, match="train window is empty"):
+        prepare_into(make_source(read_fixture_rows()), tmp_path, train_end=early)
     assert not (tmp_path / "split").exists()
 
 
-def test_split_rejects_tampered_normalized_file(make_source, tmp_path):
-    _prepare_and_split(make_source, read_fixture_rows(), tmp_path)
-    mpath = tmp_path / "processed" / "manifest.json"
-    mpath.write_text(mpath.read_text().replace('"normalized_sha256": "', '"normalized_sha256": "f'))
-    with pytest.raises(DataContractError, match="does not match"):
-        split(load_split_config(SPLIT_YAML), tmp_path / "processed", tmp_path / "split2")
+def test_real_split_config_parses():
+    cfg = load_split_config(Path(__file__).parents[1] / "configs" / "split.yaml")
+    assert cfg.split_dir == "data/split"

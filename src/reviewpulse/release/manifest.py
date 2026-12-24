@@ -1,61 +1,58 @@
-"""Release manifest constants, schema and release_id computation (spec 04, REL-01)."""
+"""Release ids and the manifest contract (spec 04, REL-01)."""
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 from functools import cache
 from pathlib import Path
 from typing import Any
 
-from reviewpulse import paths
-from reviewpulse.evaluation.protocol import canonical_json
+import jsonschema
 
-SCHEMA_DIR = Path(__file__).resolve().parents[1] / "schemas"
-RELEASES_DIR = "releases"
+from reviewpulse import ReviewPulseError, paths
+from reviewpulse.io_utils import sha256_json
+
+SCHEMA_FILE = Path(__file__).parents[1] / "schemas" / "release-manifest.v2.schema.json"
 MANIFEST_FILE = "manifest.json"
-
-# Fixed published file names per manifest `files` entry.
-FILE_NAMES = {
-    "user_mapping": "user_mapping.json",
-    "item_mapping": "item_mapping.json",
-    "seen_items": "seen_items.json",
-    "eligible_items": "eligible_items.json",
-    "pop_fallback": "pop_fallback.json",
-    "evaluation": "evaluation.json",
-}
-MODEL_FILE_NAMES = {"Pop": "pop.json", "BPR": "model.pt"}
-RELEASE_ID_RE = re.compile(r"^rel-[a-f0-9]{12}$")
+SEEN_FILE = "seen_items.json"
+SCHEMA_VERSION = "2"
+RELEASE_ID_RE = re.compile(r"rel-[a-f0-9]{12}")
 
 
-class ReleaseIdError(ValueError):
+class ReleaseIdError(ReviewPulseError):
     """Raised for a malformed release id (also prevents path traversal)."""
 
 
+class ManifestError(ReviewPulseError):
+    """Raised when a manifest does not follow the contract."""
+
+
 @cache
-def load_schema(name: str) -> dict[str, Any]:
-    return json.loads((SCHEMA_DIR / name).read_text(encoding="utf-8"))
+def _schema() -> dict[str, Any]:
+    return json.loads(SCHEMA_FILE.read_text(encoding="utf-8"))
 
 
-def release_manifest_schema() -> dict[str, Any]:
-    return load_schema("release-manifest.v1.2.schema.json")
+def validate_manifest(manifest: Any) -> None:
+    """Used before publishing and again on loading, so both agree on the format."""
+    version = manifest.get("schema_version") if isinstance(manifest, dict) else None
+    if version != SCHEMA_VERSION:
+        raise ManifestError(f"unsupported release format {version!r} (expected {SCHEMA_VERSION})")
+    try:
+        jsonschema.validate(manifest, _schema())
+    except jsonschema.ValidationError as exc:
+        raise ManifestError(exc.message) from exc
 
 
 def compute_release_id(manifest: dict[str, Any]) -> str:
-    body = {k: v for k, v in manifest.items() if k not in ("release_id", "created_at_utc")}
-    return "rel-" + hashlib.sha256(canonical_json(body).encode("utf-8")).hexdigest()[:12]
+    return "rel-" + sha256_json(manifest)[:12]
 
 
 def releases_dir() -> Path:
-    return paths.resolve(RELEASES_DIR)
+    return paths.resolve("releases")
 
 
 def check_release_id(release_id: str) -> str:
-    if not isinstance(release_id, str) or not RELEASE_ID_RE.match(release_id):
+    if not isinstance(release_id, str) or not RELEASE_ID_RE.fullmatch(release_id):
         raise ReleaseIdError(f"invalid release id {release_id!r} (expected rel-<12 hex>)")
     return release_id
-
-
-def release_path(release_id: str) -> Path:
-    return releases_dir() / check_release_id(release_id)

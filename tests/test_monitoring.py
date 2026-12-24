@@ -2,29 +2,24 @@
 
 import json
 import sqlite3
-from pathlib import Path
 
-import jsonschema
 import pytest
 from fastapi.testclient import TestClient
 
-from reviewpulse.monitoring.events import EventStore, read_events
+from reviewpulse import ReviewPulseError
+from reviewpulse.keys import UserKeyer
+from reviewpulse.monitoring.events import COLUMNS, EventStore, read_events
 from reviewpulse.monitoring.summary import INSUFFICIENT, summarize
 from reviewpulse.registry.champion import promote
 from reviewpulse.release.package import package
 from reviewpulse.serving.app import create_app
 
-SCHEMA = json.loads(
-    (Path(__file__).parents[1] / "docs/schemas/monitoring-event.v1.schema.json").read_text(
-        encoding="utf-8"
-    )
-)
 GOOD = {"user_id": "synthetic-u1", "top_k": 3}
 
 
 @pytest.fixture
 def champion(home_env):
-    rid = package(home_env["pop_run"])["release_id"]
+    rid = package(home_env["pop_run"], home_env["split_dir"])
     assert promote(rid, 0, execute=True).status == "PROMOTED"
     return {**home_env, "release_id": rid}
 
@@ -49,21 +44,21 @@ def test_mon_t01_one_event_per_request(champion, home_env):
 
     events = read_events()
     assert [e["http_status"] for e in events] == [200, 422, 503]
-    for e in events:
-        jsonschema.validate(e, SCHEMA)
+    assert all(tuple(e) == COLUMNS and e["latency_ms"] >= 0 for e in events)
     ok, bad, down = events
-    assert ok["error_code"] is None and ok["returned_item_count"] == 2
-    assert ok["fallback_used"] is False and ok["fusion_used"] is False
-    assert bad["error_code"] == "INVALID_ARGUMENT" and bad["user_key_hash"] is None
-    assert bad["top_k"] is None and bad["candidate_count"] is None
-    assert down["error_code"] == "MODEL_NOT_READY" and down["loaded_release_id"] is None
-    assert len({e["request_id"] for e in events}) == 3
+    assert (ok["returned_item_count"], ok["fallback_used"]) == (2, False)
+    for failed in (bad, down):  # no result, which is not the same as an empty one
+        assert (failed["returned_item_count"], failed["fallback_used"]) == (None, None)
+    assert bad["loaded_release_id"] == ok["loaded_release_id"] == champion["release_id"]
+    assert down["loaded_release_id"] is None
 
 
-def test_event_request_id_matches_response(champion):
+def test_successful_empty_result_counts_zero_items(champion):
     with TestClient(create_app()) as c:
-        body = c.post("/v1/recommend", json=GOOD).json()
-    assert read_events()[0]["request_id"] == body["request_id"]
+        rel = c.app.state.service.release
+        rel.seen[rel.keyer("synthetic-u1")] = list(rel.space.items)
+        assert c.post("/v1/recommend", json=GOOD).json()["empty_reason"] == "NO_CANDIDATES"
+    assert read_events()[0]["returned_item_count"] == 0
 
 
 def test_synthetic_demo_source_header(champion):
@@ -76,19 +71,17 @@ def test_synthetic_demo_source_header(champion):
 # --- MON-T02: no raw user ids in the event store ----------------------------------------------
 
 
-def test_mon_t02_no_raw_user_ids(champion):
+def test_mon_t02_no_user_identifier_is_stored(champion):
     users = ["synthetic-u1", "synthetic-u2", "never-seen-user-xyz"]
     with TestClient(create_app()) as c:
         for u in users:
             c.post("/v1/recommend", json={"user_id": u, "top_k": 3})
         c.post("/v1/recommend", json={"user_id": "synthetic-u1", "top_k": 99})  # 422
     data = _events_db(champion["home"]).read_bytes()
+    keyer = UserKeyer.from_env()
     for u in users:
         assert u.encode() not in data
-    keyed = [e["user_key_hash"] for e in read_events() if e["http_status"] == 200]
-    assert all(k and len(k) == 64 for k in keyed)
-    # the 422 happened after body parsing but before keying: no key recorded
-    assert read_events()[-1]["user_key_hash"] is None
+        assert keyer(u).encode() not in data
 
 
 # --- MON-T03: event release id equals /ready ----------------------------------------------------
@@ -114,19 +107,59 @@ def test_mon_t04_event_failure_does_not_affect_response(champion, tmp_path):
         r2 = c.post("/v1/recommend", json={"user_id": " ", "top_k": 3})
     assert r1.status_code == 200 and r1.json()["items"]
     assert r2.status_code == 422
-    assert store.failures == 2
 
 
-def test_event_store_failure_on_locked_db_is_counted(tmp_path, monkeypatch):
+def test_write_reports_failure_without_raising(tmp_path, monkeypatch):
     store = EventStore(tmp_path / "events.db")
+    assert store.write(_ev()) is True
 
-    def broken(*a, **k):
+    def locked(*a, **k):
         raise sqlite3.OperationalError("database is locked")
 
-    monkeypatch.setattr(store, "_connect", broken)
-    ev = {"request_id": "r", "source": "api", "latency_ms": 1, "http_status": 200}
-    assert store.write(ev) is False
-    assert store.failures == 1
+    monkeypatch.setattr(sqlite3, "connect", locked)
+    assert store.write(_ev()) is False
+
+
+def test_old_event_table_is_readable_but_never_written(home_env):
+    """Seven of the old columns carry over; old files are not changed by new requests."""
+    path = _events_db(home_env["home"])
+    path.parent.mkdir(parents=True)
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE events (event_id TEXT PRIMARY KEY, request_id TEXT NOT NULL,"
+        " time_utc TEXT NOT NULL, loaded_release_id TEXT, source TEXT NOT NULL, top_k INTEGER,"
+        " returned_item_count INTEGER, fallback_used INTEGER, latency_ms REAL NOT NULL,"
+        " http_status INTEGER NOT NULL)"
+    )
+    conn.execute(
+        "INSERT INTO events VALUES"
+        " ('e', 'r', '2026-11-23T00:00:00.000Z', 'rel-old', 'api', 3, 2, 1, 5.0, 200)"
+    )
+    conn.commit()
+    conn.close()
+    before = path.read_bytes()
+    assert EventStore(path).write(_ev()) is False
+    assert path.read_bytes() == before
+    (event,) = read_events()
+    assert (event["loaded_release_id"], event["fallback_used"]) == ("rel-old", True)
+
+
+def test_since_is_an_inclusive_utc_bound(home_env, monkeypatch):
+    import reviewpulse.monitoring.events as events_mod
+
+    store = EventStore(_events_db(home_env["home"]))
+    for ms in ("50.999", "51.000", "51.123"):
+        stamp = f"2026-11-23T07:28:{ms}Z"
+        monkeypatch.setattr(events_mod, "_format_time", lambda t, stamp=stamp: stamp)
+        store.write(_ev())
+    monkeypatch.undo()
+    monkeypatch.setenv("RP_HOME", str(home_env["home"]))
+    assert len(read_events()) == 3
+    assert len(read_events(since="2026-11-23T07:28:51Z")) == 2
+    assert len(read_events(since="2026-11-23T16:28:51.123+09:00")) == 1
+    assert len(read_events(since="2026-11-23")) == 3
+    with pytest.raises(ReviewPulseError, match="invalid ISO time"):
+        read_events(since="yesterday")
 
 
 # --- summary --------------------------------------------------------------------------------------
@@ -151,7 +184,7 @@ def test_summary_groups_rates_and_percentiles():
     events += [_ev(status=422, latency=1.0), _ev(status=503, latency=1.0)]
     events += [_ev(source="synthetic_demo") for _ in range(3)]
     out = summarize(events, min_events=20)
-    assert out["online_recommendation_quality"]["status"] == "UNAVAILABLE"
+    assert set(out) == {"total_events", "groups"}
     api, demo = out["groups"]
     assert (api["source"], demo["source"]) == ("api", "synthetic_demo")
     assert api["requests"] == 22 and api["http_4xx"] == 1 and api["http_5xx"] == 1
@@ -162,7 +195,7 @@ def test_summary_groups_rates_and_percentiles():
 
     lat = [float(i) for i in range(1, 21)] + [1.0, 1.0]
     assert api["latency_p95_ms"] == pytest.approx(float(np.percentile(lat, 95)))
-    assert demo["status"] == INSUFFICIENT and demo["latency_p95_ms"] == INSUFFICIENT
+    assert demo["status"] == INSUFFICIENT and demo["latency_p95_ms"] is None
     assert demo["requests"] == 3  # counts are still shown
 
 
@@ -174,9 +207,42 @@ def test_summary_separates_releases():
     ]
 
 
+def test_t10_sample_group():
+    events = [
+        _ev(latency=18, fallback=False, returned=1),
+        _ev(status=422, latency=4),
+        _ev(latency=30, fallback=True, returned=0),
+    ]
+    (g,) = summarize(events, min_events=3)["groups"]
+    assert g["status"] == "OK"
+    assert g["latency_p50_ms"] == pytest.approx(18)
+    assert g["latency_p95_ms"] == pytest.approx(28.8)
+    assert g["fallback_rate"] == g["empty_rate"] == pytest.approx(0.5)
+    (g,) = summarize(events)["groups"]  # default minimum is 20
+    assert g == {
+        "loaded_release_id": "rel-a",
+        "source": "api",
+        "status": INSUFFICIENT,
+        "requests": 3,
+        "http_2xx": 2,
+        "http_4xx": 1,
+        "http_5xx": 0,
+        "latency_p50_ms": None,
+        "latency_p95_ms": None,
+        "fallback_rate": None,
+        "empty_rate": None,
+    }
+
+
+def test_no_successful_request_keeps_latency_but_has_no_rates():
+    (g,) = summarize([_ev(status=503, latency=2.0)] * 3, min_events=3)["groups"]
+    assert (g["status"], g["latency_p50_ms"]) == ("OK", 2.0)
+    assert g["fallback_rate"] is None and g["empty_rate"] is None
+
+
 def test_summary_empty():
     out = summarize([], min_events=20)
-    assert out["groups"] == [] and out["total_events"] == 0
+    assert out == {"total_events": 0, "groups": []}
 
 
 def test_cli_monitor_summary(champion, capsys):

@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ReviewPulse ReleaseManifest v2",
+  "description": "manifest.json of a release directory. The release id is derived from its content (release/manifest.py). File hashes, the key fingerprint, matrix shapes and a smoke inference are checked by release/loader.py.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "run_id", "model_kind", "build", "key_id", "validation", "files"],
+  "$defs": {
+    "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "unit": {"type": "number", "minimum": 0, "maximum": 1}
+  },
+  "properties": {
+    "schema_version": {"const": "2"},
+    "run_id": {"type": "string", "minLength": 1},
+    "model_kind": {"enum": ["Pop", "BPR"]},
+    "build": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["git_commit", "git_dirty"],
+      "properties": {
+        "git_commit": {"type": "string", "minLength": 1},
+        "git_dirty": {"type": "boolean", "description": "True if training or packaging ran on a dirty or unknown tree; the gate rejects it"}
+      }
+    },
+    "key_id": {"type": "string", "pattern": "^[a-f0-9]{16}$", "description": "Fingerprint of RP_USER_KEY; never the key itself"},
+    "validation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ndcg_at_10", "recall_at_10", "coverage_at_10", "valid_user_count", "split_sha256", "protocol_sha256", "ground_truth_sha256"],
+      "properties": {
+        "ndcg_at_10": {"$ref": "#/$defs/unit"},
+        "recall_at_10": {"$ref": "#/$defs/unit"},
+        "coverage_at_10": {"$ref": "#/$defs/unit"},
+        "valid_user_count": {"type": "integer", "minimum": 1},
+        "pop_ndcg_at_10": {"$ref": "#/$defs/unit", "description": "BPR only: Pop scored in the same validation context"},
+        "split_sha256": {"$ref": "#/$defs/sha256"},
+        "protocol_sha256": {"$ref": "#/$defs/sha256"},
+        "ground_truth_sha256": {"$ref": "#/$defs/sha256"}
+      }
+    },
+    "files": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pop.json", "seen_items.json"],
+      "properties": {
+        "pop.json": {"$ref": "#/$defs/sha256"},
+        "seen_items.json": {"$ref": "#/$defs/sha256"},
+        "model.pt": {"$ref": "#/$defs/sha256"}
+      }
+    }
+  },
+  "if": {"properties": {"model_kind": {"const": "BPR"}}},
+  "then": {
+    "properties": {
+      "validation": {"required": ["pop_ndcg_at_10"]},
+      "files": {"required": ["model.pt"]}
+    }
+  },
+  "else": {
+    "properties": {
+      "validation": {"properties": {"pop_ndcg_at_10": false}},
+      "files": {"properties": {"model.pt": false}}
+    }
+  }
+}

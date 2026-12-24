@@ -1,8 +1,8 @@
 """`reviewpulse package --run-id`: build an immutable release bundle (spec 04, REL-01).
 
-Everything the service needs is packaged together (C-04): model, mappings, seen
-items (only up to train_end), eligible items, Pop fallback and the validation
-evaluation. User ids only appear as HMAC user keys (C-09).
+Everything the service needs is packaged together (C-04): Pop scores (which also define
+the eligible items), seen items up to train_end and, for BPR, the matrices. Users only
+appear as HMAC user keys (C-09).
 """
 
 from __future__ import annotations
@@ -16,164 +16,107 @@ from typing import Any
 
 import pandas as pd
 
-from reviewpulse import paths, tracking
-from reviewpulse.data.contracts import DataContractError
-from reviewpulse.data.split import load_split_config
-from reviewpulse.evaluation.protocol import protocol_sha256
-from reviewpulse.io_utils import sha256_file, utc_now_iso, write_text_lf
+from reviewpulse import ReviewPulseError, tracking
+from reviewpulse.data.split import read_manifest, read_window, validation_split_sha256
+from reviewpulse.io_utils import pretty_json, sha256_file, sha256_json, write_text_lf
 from reviewpulse.keys import UserKeyer
+from reviewpulse.models.bpr import MODEL_FILE, BPRModel
 from reviewpulse.models.pop import POP_FILE, PopModel
+from reviewpulse.release.loader import load_release
 from reviewpulse.release.manifest import (
-    FILE_NAMES,
     MANIFEST_FILE,
-    MODEL_FILE_NAMES,
+    SCHEMA_VERSION,
+    SEEN_FILE,
     compute_release_id,
     releases_dir,
+    validate_manifest,
 )
+from reviewpulse.tracking import VAL_PREFIX
 
 
-class PackageError(RuntimeError):
+class PackageError(ReviewPulseError):
     """Raised when a run cannot be packaged into a consistent release."""
-
-
-def _dump(obj: Any, path: Path) -> None:
-    write_text_lf(path, json.dumps(obj, sort_keys=True, separators=(",", ":")) + "\n")
-
-
-def pop_fallback_payload(pop: PopModel) -> list[list]:
-    return [[i, pop.scores[i]] for i in pop.ranked_items()]
 
 
 def seen_items_payload(train: pd.DataFrame, keyer: UserKeyer) -> dict[str, list[str]]:
     """user_key -> sorted items reviewed before train_end (any rating)."""
-    pairs = train[["user_id", "item_id"]].drop_duplicates()
-    seen: dict[str, list[str]] = {}
-    for user, items in pairs.groupby("user_id", sort=True)["item_id"]:
-        seen[keyer(user)] = sorted(items)
-    return seen
+    by_user = train.groupby("user_id")["item_id"]
+    return {keyer(user): sorted(set(items)) for user, items in by_user}
 
 
-def _download_run(run_id: str, dst: Path) -> tuple[dict[str, str], Path]:
-    import mlflow
-
+def _validation(params: dict[str, str], metrics: dict[str, float]) -> dict[str, Any]:
+    """The run's validation result and the digests that make it comparable."""
+    names = ["ndcg_at_10", "recall_at_10", "coverage_at_10"]
+    if params["model_kind"] == "BPR":
+        names.append("pop_ndcg_at_10")
     try:
-        run = mlflow.get_run(run_id)
-    except Exception as exc:  # mlflow raises its own exception types
-        raise PackageError(f"MLflow run {run_id} not found: {exc}") from exc
-    local = Path(mlflow.artifacts.download_artifacts(run_id=run_id, dst_path=str(dst)))
-    return dict(run.data.params), local
+        return {
+            **{n: metrics[VAL_PREFIX + n] for n in names},
+            "valid_user_count": int(metrics[VAL_PREFIX + "valid_user_count"]),
+            **{k: params[k] for k in ("split_sha256", "protocol_sha256", "ground_truth_sha256")},
+        }
+    except KeyError as exc:
+        raise PackageError(f"run has no validation result: {exc.args[0]} is missing") from exc
 
 
-def _check_run(params: dict[str, str], evaluation: dict, expected: dict[str, str]) -> None:
-    for key, value in expected.items():
-        if params.get(key) != value:
-            raise PackageError(
-                f"run param {key}={params.get(key)!r} does not match current data ({value!r})"
-            )
-    if evaluation.get("eval_split") != "validation":
-        raise PackageError("run evaluation is not a validation evaluation")
-    for key in ("split_sha256", "protocol_sha256"):
-        if evaluation.get(key) != expected[key]:
-            raise PackageError(f"run evaluation {key} does not match current data")
-
-
-def package(
-    run_id: str,
-    split_config: str | Path = "configs/split.yaml",
-    experiment: str = "reviewpulse",
-    allow_dirty: bool = False,
-) -> dict[str, Any]:
-    """Package an MLflow run into releases/<release_id>/ and return the manifest."""
+def package(run_id: str, split_dir: Path, allow_dirty: bool = False) -> str:
+    """Package an MLflow run into releases/<release_id>/ and return the release id."""
     keyer = UserKeyer.from_env()
-    split_cfg = load_split_config(paths.resolve(split_config))
-    split_dir = paths.resolve(split_cfg.split_dir)
-    manifest_path = split_dir / MANIFEST_FILE
-    if not manifest_path.exists():
-        raise DataContractError(f"split manifest not found: {manifest_path}")
-    split_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    expected = {
-        "split_sha256": split_manifest["split_sha256"],
-        "protocol_sha256": protocol_sha256(split_cfg.evaluation),
-        "normalized_sha256": split_manifest["normalized_sha256"],
-        "train_end": split_manifest["train_end"],
-        "user_key_id": keyer.key_id,
-    }
-
-    current_git = tracking.git_info()
-    if current_git["git_dirty"] == "true" and not allow_dirty:
+    git_dirty = tracking.git_info()["git_dirty"] != "false"
+    if git_dirty and not allow_dirty:
         raise PackageError("working tree is dirty; commit first or pass --allow-dirty")
+    split_manifest = read_manifest(split_dir)
+    train = read_window(split_dir, "train")
+    pop = PopModel.fit(train)
 
-    tracking.configure(experiment)
     releases = releases_dir()
     releases.mkdir(parents=True, exist_ok=True)
+    staging = releases / f".staging-{uuid.uuid4().hex}"
     with tempfile.TemporaryDirectory() as tmp:
-        params, art = _download_run(run_id, Path(tmp))
+        params, metrics, artifacts = tracking.fetch_run(run_id, tmp)
         kind = params.get("model_kind")
-        if kind not in MODEL_FILE_NAMES:
+        if kind not in ("Pop", "BPR"):
             raise PackageError(f"run {run_id} has unknown model_kind {kind!r}")
-        evaluation = json.loads((art / FILE_NAMES["evaluation"]).read_text(encoding="utf-8"))
-        if evaluation.get("run_id") != run_id or evaluation.get("model_kind") != kind:
-            raise PackageError("run evaluation.json does not belong to this run")
-        _check_run(params, evaluation, expected)
-
-        train = pd.read_parquet(split_dir / "train.parquet")
-        pop = PopModel.fit(train)
-        if PopModel.load(art / POP_FILE).scores != pop.scores:
+        expected = {
+            "split_sha256": validation_split_sha256(split_manifest),
+            "protocol_sha256": sha256_json(split_manifest["evaluation"]),
+            "user_key_id": keyer.key_id,
+        }
+        for key, value in expected.items():
+            if params.get(key) != value:
+                raise PackageError(f"run param {key} does not match the current data or key")
+        if PopModel.load(artifacts / POP_FILE).scores != pop.scores:
             raise PackageError("Pop scores in the run differ from the current train window")
-        eligible = sorted(pop.scores)
-        item_mapping = json.loads((art / FILE_NAMES["item_mapping"]).read_text("utf-8"))
-        if set(item_mapping) != set(eligible):
-            raise PackageError("run item mapping does not cover exactly the eligible items")
+        if kind == "BPR":
+            BPRModel.load_run(artifacts, sorted(pop.scores))  # proves Q row order and shapes
 
-        staging = releases / f".staging-{uuid.uuid4().hex}"
-        staging.mkdir()
         try:
-            model_name = MODEL_FILE_NAMES[kind]
-            shutil.copyfile(art / model_name, staging / model_name)
-            for name in ("user_mapping", "item_mapping", "evaluation"):
-                shutil.copyfile(art / FILE_NAMES[name], staging / FILE_NAMES[name])
-            _dump(seen_items_payload(train, keyer), staging / FILE_NAMES["seen_items"])
-            _dump(eligible, staging / FILE_NAMES["eligible_items"])
-            _dump(pop_fallback_payload(pop), staging / FILE_NAMES["pop_fallback"])
-
-            files = {"model": model_name, **FILE_NAMES}
+            staging.mkdir()
+            pop.save(staging)
+            seen = json.dumps(seen_items_payload(train, keyer), sort_keys=True)
+            write_text_lf(staging / SEEN_FILE, seen + "\n")
+            if kind == "BPR":
+                shutil.copyfile(artifacts / MODEL_FILE, staging / MODEL_FILE)
             manifest = {
-                "schema_version": "1.2",
-                "release_id": "",
-                "rec_model": {
-                    "kind": kind,
-                    "run_id": run_id,
-                    "training_window_end_utc": split_manifest["train_end"],
-                },
-                "dataset": {
-                    "normalized_sha256": expected["normalized_sha256"],
-                    "split_sha256": expected["split_sha256"],
-                    "protocol_sha256": expected["protocol_sha256"],
-                    "history_cutoff_utc": split_manifest["train_end"],
-                },
-                "user_key": {"scheme": "hmac-sha256", "key_id": keyer.key_id},
-                "files": {
-                    role: {"path": name, "sha256": sha256_file(staging / name)}
-                    for role, name in files.items()
-                },
+                "schema_version": SCHEMA_VERSION,
+                "run_id": run_id,
+                "model_kind": kind,
                 "build": {
                     "git_commit": params.get("git_commit", "unknown"),
-                    "git_dirty": params.get("git_dirty") != "false"
-                    or current_git["git_dirty"] == "true",
+                    # a clean tree now does not clean a run that was trained dirty
+                    "git_dirty": git_dirty or params.get("git_dirty") != "false",
                 },
-                "created_at_utc": utc_now_iso(),
+                "key_id": keyer.key_id,
+                "validation": _validation(params, metrics),
+                "files": {f.name: sha256_file(f) for f in staging.iterdir()},
             }
-            manifest["release_id"] = compute_release_id(manifest)
-            write_text_lf(
-                staging / MANIFEST_FILE, json.dumps(manifest, indent=2, sort_keys=True) + "\n"
-            )
-            final = releases / manifest["release_id"]
-            if final.exists():
-                # identical content -> identical release_id: keep the existing bundle
-                shutil.rmtree(staging)
-                return json.loads((final / MANIFEST_FILE).read_text(encoding="utf-8"))
-            staging.rename(final)
-        except BaseException:
+            validate_manifest(manifest)
+            write_text_lf(staging / MANIFEST_FILE, pretty_json(manifest))
+            release_id = compute_release_id(manifest)
+            if (releases / release_id).exists():
+                load_release(release_id)  # same id: reuse it only if it is complete
+            else:
+                staging.rename(releases / release_id)
+        finally:
             shutil.rmtree(staging, ignore_errors=True)
-            raise
-    return manifest
+    return release_id

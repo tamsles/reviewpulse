@@ -1,19 +1,17 @@
 """T13a: end-to-end on the synthetic fixture through the CLI (OPS-T01 evidence) + OPS-T03.
 
-prepare -> split -> train Pop / BPR (2 epochs) -> package -> gate -> promote -> API -> monitor.
+prepare -> train Pop / BPR (2 epochs) -> package -> gate -> promote -> API -> monitor.
 """
 
 import json
 import re
-import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
-import yaml
 from fastapi.testclient import TestClient
 
-from conftest import FAKE_KEY, FIXTURES, short
+from conftest import home_vars, make_home, short
 from reviewpulse import cli
 
 REPO = Path(__file__).parents[1]
@@ -26,45 +24,29 @@ def _run(capsys, *argv):
 
 
 def test_e2e_synthetic_pipeline(tmp_path, monkeypatch, capsys):
-    home = tmp_path / "home"
-    shutil.copytree(REPO / "configs", home / "configs")
-    # synthetic inputs instead of the real dataset (C-11: CI never downloads data)
-    for name in ("source.yaml", "split.yaml", "train.yaml"):
-        shutil.copy(FIXTURES / name, home / "configs" / name)
-    shutil.copy(FIXTURES / "synthetic_reviews.jsonl", home / "raw.jsonl")
-    src = yaml.safe_load((home / "configs" / "source.yaml").read_text())
-    src["source"]["raw_path"] = "raw.jsonl"
-    (home / "configs" / "source.yaml").write_text(yaml.safe_dump(src))
-
-    monkeypatch.setenv("RP_HOME", str(home))
-    monkeypatch.setenv("RP_USER_KEY", FAKE_KEY)
-    monkeypatch.setenv("MLFLOW_TRACKING_URI", f"sqlite:///{(home / 'mlflow.db').as_posix()}")
-    monkeypatch.setenv("RP_MLRUNS_DIR", str(home / "mlruns"))
+    home = make_home(tmp_path / "home")
+    for name, value in home_vars(home).items():
+        monkeypatch.setenv(name, value)
     from reviewpulse import tracking
 
-    # the temporary home is not a git checkout; pretend it is a clean one
+    # this test may run on a dirty checkout; real git provenance is checked by the demo
     monkeypatch.setattr(
         tracking, "git_info", lambda cwd=None: {"git_commit": "e2e", "git_dirty": "false"}
     )
 
     assert _run(capsys, "data", "prepare")[0] == 0
-    code, split = _run(capsys, "data", "split")
-    assert code == 0 and split["windows"]["train"]["interactions"] == 6
+    code, (pop_run,) = _run(capsys, "train", "--model", "Pop")
+    assert code == 0
+    code, (bpr_run,) = _run(capsys, "train", "--model", "BPR")
+    assert code == 0
 
-    code, pop_runs = _run(capsys, "train", "--model", "Pop")
+    code, pop_id = _run(capsys, "package", "--run-id", pop_run)
     assert code == 0
-    code, bpr_runs = _run(capsys, "train", "--model", "BPR")
+    code, bpr_id = _run(capsys, "package", "--run-id", bpr_run)
     assert code == 0
-    assert pop_runs[0]["metrics"]["ndcg_at_10"] == pytest.approx(1.0)  # golden
-
-    code, pop_rel = _run(capsys, "package", "--run-id", pop_runs[0]["run_id"])
-    assert code == 0
-    code, bpr_rel = _run(capsys, "package", "--run-id", bpr_runs[0]["run_id"])
-    assert code == 0
-    pop_id, bpr_id = pop_rel["release_id"], bpr_rel["release_id"]
 
     code, decision = _run(capsys, "gate", "--release-id", bpr_id)
-    assert code == 3 and decision["reason"] == "NOT_BETTER_THAN_POP"
+    assert code == 3 and decision["reason"].startswith("NOT_BETTER_THAN_POP")
     code, decision = _run(capsys, "gate", "--release-id", pop_id)
     assert code == 0
 
@@ -75,7 +57,7 @@ def test_e2e_synthetic_pipeline(tmp_path, monkeypatch, capsys):
     code, done = _run(capsys, *argv)
     assert code == 0 and done["status"] == "PROMOTED"
     code, shown = _run(capsys, "champion", "show")
-    assert shown["champion"]["release_id"] == pop_id and shown["champion"]["version_counter"] == 1
+    assert shown["champion"] == {"release_id": pop_id, "version_counter": 1}
 
     from reviewpulse.serving.app import create_app
 
@@ -93,7 +75,6 @@ def test_e2e_synthetic_pipeline(tmp_path, monkeypatch, capsys):
     assert code == 0
     (group,) = summary["groups"]
     assert group["requests"] == 3 and group["http_4xx"] == 1
-    assert summary["online_recommendation_quality"]["status"] == "UNAVAILABLE"
 
 
 # --- OPS-T03: no data, secrets or state in the repository --------------------------------

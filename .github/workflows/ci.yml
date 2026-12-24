@@ -10,6 +10,7 @@ permissions:
   contents: read
 
 env:
+  MLFLOW_DISABLE_TELEMETRY: "true"
   MLFLOW_DISABLE_AGENT_HINT: "1"
   PYTHONUTF8: "1"
 

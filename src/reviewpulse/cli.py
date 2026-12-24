@@ -4,64 +4,50 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import sys
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
 
-from reviewpulse import paths
+from reviewpulse import ReviewPulseError, paths
+
+
+def _print(obj: Any) -> None:
+    """Results go to stdout as JSON; progress and errors go to stderr."""
+    print(json.dumps(obj, indent=2, sort_keys=True))
+
+
+def _split_dir(args: argparse.Namespace) -> Path:
+    from reviewpulse.data.split import configured_split_dir, load_split_config
+
+    return configured_split_dir(load_split_config(paths.resolve(args.split)))
 
 
 def _cmd_data_prepare(args: argparse.Namespace) -> int:
     from reviewpulse.data.contracts import load_source_config
     from reviewpulse.data.prepare import prepare
+    from reviewpulse.data.split import load_split_config
 
-    cfg = load_source_config(paths.resolve(args.source))
-    manifest = prepare(cfg)
-    print(json.dumps(manifest, indent=2, sort_keys=True))
-    return 0
-
-
-def _cmd_data_split(args: argparse.Namespace) -> int:
-    from reviewpulse.data.split import load_split_config, split
-
-    cfg = load_split_config(paths.resolve(args.split))
-    manifest = split(cfg)
-    print(json.dumps(manifest, indent=2, sort_keys=True))
+    source = load_source_config(paths.resolve(args.source))
+    _print(prepare(source, load_split_config(paths.resolve(args.split))))
     return 0
 
 
 def _cmd_train(args: argparse.Namespace) -> int:
-    from reviewpulse.train import train
+    from reviewpulse.train import load_train_settings, train
 
-    results = train(
-        args.model,
-        split_config=args.split,
-        train_config=args.train_config,
-        grid=args.grid,
-        log=lambda msg: print(msg, file=sys.stderr, flush=True),
-    )
-    rows = []
-    for r in results:
-        ev = r["evaluation"]
-        rows.append(
-            {
-                "run_id": r["run_id"],
-                "model_kind": r["model_kind"],
-                "config": r.get("config"),
-                "best_epoch": r.get("best_epoch"),
-                "train_seconds": r.get("train_seconds"),
-                "split_sha256": ev["split_sha256"],
-                "metrics": ev["metrics"],
-                "counts": ev["counts"],
-            }
-        )
-    print(json.dumps(rows, indent=2, sort_keys=True))
+    logging.basicConfig(format="%(message)s")  # stderr
+    logging.getLogger("reviewpulse").setLevel(logging.INFO)
+    settings = load_train_settings(paths.resolve(args.train_config))
+    _print(train(args.model, _split_dir(args), settings, grid=args.grid))
     return 0
 
 
 def _cmd_package(args: argparse.Namespace) -> int:
     from reviewpulse.release.package import package
 
-    manifest = package(args.run_id, split_config=args.split, allow_dirty=args.allow_dirty)
-    print(json.dumps(manifest, indent=2, sort_keys=True))
+    _print(package(args.run_id, _split_dir(args), allow_dirty=args.allow_dirty))
     return 0
 
 
@@ -69,8 +55,8 @@ def _cmd_gate(args: argparse.Namespace) -> int:
     from reviewpulse.registry.gate import gate
 
     decision = gate(args.release_id)
-    print(json.dumps(decision.to_dict(), indent=2, sort_keys=True))
-    return 0 if decision.passed else 3
+    _print(asdict(decision))
+    return 0 if decision.status == "PASSED" else 3
 
 
 _EXIT = {"DRY_RUN": 0, "PROMOTED": 0, "ROLLED_BACK": 0, "REJECTED": 3, "CONFLICT": 4}
@@ -79,19 +65,19 @@ _EXIT = {"DRY_RUN": 0, "PROMOTED": 0, "ROLLED_BACK": 0, "REJECTED": 3, "CONFLICT
 def _cmd_promote(args: argparse.Namespace) -> int:
     from reviewpulse.registry.champion import promote, rollback
 
-    fn = promote if args.group == "promote" else rollback
-    result = fn(args.release_id, args.expected_version, execute=args.execute, actor=args.actor)
-    print(json.dumps(result.to_dict(), indent=2, sort_keys=True))
+    switch = promote if args.group == "promote" else rollback
+    result = switch(args.release_id, args.expected_version, execute=args.execute)
+    _print(asdict(result))
     return _EXIT[result.status]
 
 
 def _cmd_champion_show(args: argparse.Namespace) -> int:
-    from reviewpulse.registry.champion import history, show
+    from reviewpulse.registry.state import history, read_champion
 
-    out = {"champion": show()}
+    out: dict[str, Any] = {"champion": asdict(read_champion())}
     if args.history:
         out["history"] = history(args.history)
-    print(json.dumps(out, indent=2, sort_keys=True))
+    _print(out)
     return 0
 
 
@@ -113,22 +99,22 @@ def _cmd_monitor_summary(args: argparse.Namespace) -> int:
     from reviewpulse.serving.app import load_runtime
 
     min_events = args.min_events if args.min_events is not None else load_runtime()["min_events"]
-    print(json.dumps(summarize(read_events(since=args.since), min_events), indent=2))
+    _print(summarize(read_events(since=args.since), min_events))
     return 0
 
 
 def _cmd_freeze_test(args: argparse.Namespace) -> int:
-    from reviewpulse.final_eval import freeze
+    from reviewpulse.final_eval import FROZEN_FILE, freeze
 
-    print(json.dumps(freeze(args.run_id, split_config=args.split), indent=2, sort_keys=True))
+    freeze(args.run_id, _split_dir(args))
+    _print(str(paths.resolve(FROZEN_FILE)))
     return 0
 
 
 def _cmd_evaluate_test(args: argparse.Namespace) -> int:
     from reviewpulse.final_eval import evaluate_test
 
-    record = evaluate_test(args.run_id, confirm_final=args.confirm_final, split_config=args.split)
-    print(json.dumps(record, indent=2, sort_keys=True))
+    _print(evaluate_test(args.run_id, _split_dir(args), confirm_final=args.confirm_final))
     return 0
 
 
@@ -136,14 +122,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="reviewpulse")
     groups = parser.add_subparsers(dest="group", required=True)
 
-    data = groups.add_parser("data", help="data preparation and split")
+    data = groups.add_parser("data", help="data preparation")
     data_cmds = data.add_subparsers(dest="command", required=True)
-    p_prepare = data_cmds.add_parser("prepare", help="raw reviews -> normalized parquet")
+    p_prepare = data_cmds.add_parser("prepare", help="raw reviews -> train/valid/test windows")
     p_prepare.add_argument("--source", default="configs/source.yaml")
+    p_prepare.add_argument("--split", default="configs/split.yaml")
     p_prepare.set_defaults(handler=_cmd_data_prepare)
-    p_split = data_cmds.add_parser("split", help="temporal split into train/valid/test")
-    p_split.add_argument("--split", default="configs/split.yaml")
-    p_split.set_defaults(handler=_cmd_data_split)
 
     p_train = groups.add_parser("train", help="train Pop or BPR and evaluate on validation")
     p_train.add_argument("--model", required=True, choices=["Pop", "BPR"])
@@ -167,7 +151,6 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--release-id", required=True)
         p.add_argument("--expected-version", required=True, type=int)
         p.add_argument("--execute", action="store_true", help="actually move the pointer")
-        p.add_argument("--actor", default="local-cli")
         p.set_defaults(handler=_cmd_promote)
 
     p_freeze = groups.add_parser("freeze-test", help="freeze configs and runs for the test eval")
@@ -196,47 +179,16 @@ def build_parser() -> argparse.ArgumentParser:
     champ = groups.add_parser("champion", help="champion pointer")
     champ_cmds = champ.add_subparsers(dest="command", required=True)
     p_show = champ_cmds.add_parser("show", help="show the current champion")
-    p_show.add_argument("--history", type=int, default=0, help="also show N log entries")
+    p_show.add_argument("--history", type=int, default=0, help="also show the last N switches")
     p_show.set_defaults(handler=_cmd_champion_show)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
-    from reviewpulse.data.contracts import DataContractError
-    from reviewpulse.evaluation.evaluator import EvaluationError
-    from reviewpulse.evaluation.protocol import ProtocolError
-    from reviewpulse.final_eval import FinalEvalError
-    from reviewpulse.keys import UserKeyError
-    from reviewpulse.models.bpr import BPRError
-    from reviewpulse.registry.champion import PromotionError
-    from reviewpulse.registry.gate import QualityConfigError
-    from reviewpulse.release.loader import BundleInvalid
-    from reviewpulse.release.manifest import ReleaseIdError
-    from reviewpulse.release.package import PackageError
-
-    handled = (
-        DataContractError,
-        EvaluationError,
-        ProtocolError,
-        UserKeyError,
-        BPRError,
-        BundleInvalid,
-        PackageError,
-        QualityConfigError,
-        ReleaseIdError,
-        PromotionError,
-        FinalEvalError,
-    )
-
-    parser = build_parser()
-    args = parser.parse_args(argv)
-    handler = getattr(args, "handler", None)
-    if handler is None:
-        parser.print_help()
-        return 2
+    args = build_parser().parse_args(argv)
     try:
-        return int(handler(args) or 0)
-    except handled as exc:
+        return args.handler(args)
+    except ReviewPulseError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 

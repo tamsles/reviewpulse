@@ -1,7 +1,8 @@
 """T06: BPR (REC-T02, REC-T03, REC-T06) plus negative-sampling counterexamples."""
 
+import itertools
 import json
-import math
+import logging
 import subprocess
 import sys
 
@@ -21,22 +22,29 @@ def _key(u):
     return "key-" + u
 
 
+def _increasing():
+    """An eval_fn that improves every epoch, so the last epoch is kept."""
+    epochs = itertools.count(1)
+    return lambda model: next(epochs)
+
+
 def _fit(golden, cfg=CFG, eval_fn=None):
-    return BPRModel.fit(golden["frames"]["train"], _key, cfg, eval_fn=eval_fn)
+    return BPRModel.fit(golden["frames"]["train"], _key, cfg, eval_fn or _increasing())
 
 
 # --- REC-T02: trains on fixture with finite loss ------------------------------
 
 
-def test_rec_t02_trains_two_epochs_finite_loss(golden):
-    model, hist = _fit(golden)
-    assert len(hist.losses) == 2
-    assert all(math.isfinite(x) for x in hist.losses)
+def test_rec_t02_trains_two_epochs_finite_loss(golden, caplog):
+    with caplog.at_level(logging.INFO, logger="reviewpulse"):
+        model = _fit(golden)
+    losses = [record.args[1] for record in caplog.records]
+    assert len(losses) == 2 and np.isfinite(losses).all()
     assert np.isfinite(model.P).all() and np.isfinite(model.Q).all()
 
 
 def test_bpr_mappings(golden):
-    model, _ = _fit(golden)
+    model = _fit(golden)
     # users with >= 1 positive in train: u1 (a, b), u2 (a), u3 (c)
     assert set(model.user_index) == {"key-synthetic-u1", "key-synthetic-u2", "key-synthetic-u3"}
     # all eligible items, including d which only has a 1-star review
@@ -50,14 +58,13 @@ def test_bpr_user_with_only_low_ratings_not_mapped(golden):
     low["user_id"], low["rating"], low["is_positive"] = "synthetic-u8", 1.0, False
     import pandas as pd
 
-    model, _ = BPRModel.fit(pd.concat([train, low]), _key, CFG)
+    model = BPRModel.fit(pd.concat([train, low]), _key, CFG, _increasing())
     assert not model.knows_user("key-synthetic-u8")
 
 
 def test_bpr_training_is_deterministic(golden):
-    a, ha = _fit(golden)
-    b, hb = _fit(golden)
-    assert ha.losses == hb.losses
+    a = _fit(golden)
+    b = _fit(golden)
     np.testing.assert_array_equal(a.P, b.P)
     np.testing.assert_array_equal(a.Q, b.Q)
 
@@ -68,24 +75,23 @@ def test_bpr_early_stopping_keeps_best_epoch(golden):
     snapshots = []
 
     def eval_fn(m):
-        snapshots.append(m.P.copy())
+        snapshots.append((m.P.copy(), m.Q.copy()))
         return next(scores)
 
-    model, hist = _fit(golden, cfg, eval_fn)
-    assert hist.best_epoch == 2
-    assert len(hist.val_ndcg) == 5  # stopped after 3 epochs without improvement
-    np.testing.assert_array_equal(model.P, snapshots[1])
+    model = _fit(golden, cfg, eval_fn)
+    assert len(snapshots) == 5  # stopped after 3 epochs without improvement
+    np.testing.assert_array_equal(model.P, snapshots[1][0])  # epoch 2 was the best
+    np.testing.assert_array_equal(model.Q, snapshots[1][1])
+    assert not np.array_equal(model.P, snapshots[-1][0])
 
 
 def test_bpr_evaluates_with_shared_evaluator(golden):
     f = golden["frames"]
     ctx = build_context(f["train"], f["valid"], golden["protocol"], key_fn=_key)
-    model, _ = _fit(golden)
+    model = _fit(golden)
     pop = PopModel.fit(f["train"])
-    ev = evaluate(ctx, model, pop, "r", "validation", golden["manifest"]["split_sha256"])
-    assert ev["model_kind"] == "BPR"
-    assert ev["counts"]["fallback_user_count"] == 0
-    assert 0.0 <= ev["metrics"]["ndcg_at_10"] <= 1.0
+    assert all(model.knows_user(u["user_key"]) for u in ctx.users)
+    assert 0.0 <= evaluate(ctx, model, pop)["ndcg_at_10"] <= 1.0
 
 
 # --- negative sampling counterexamples ---------------------------------------
@@ -114,7 +120,7 @@ def test_bpr_negatives_exclude_low_rated_train_items(golden, monkeypatch):
         return out
 
     monkeypatch.setattr(bpr_mod, "sample_negatives", spy)
-    model, _ = _fit(golden)
+    model = _fit(golden)
     inv_items = {v: k for k, v in model.item_index.items()}
     inv_users = {v: k for k, v in model.user_index.items()}
     train = golden["frames"]["train"]
@@ -141,19 +147,21 @@ def test_negative_sampling_impossible_raises(golden):
         for x in "abcd"
     ]
     with pytest.raises(BPRError, match="every item"):
-        BPRModel.fit(pd.concat([train, pd.DataFrame(rows)]), _key, CFG)
+        BPRModel.fit(pd.concat([train, pd.DataFrame(rows)]), _key, CFG, _increasing())
 
 
 # --- REC-T03: save -> new process load -> identical top-10 --------------------
 
 LOAD_SCRIPT = """
 import json, sys
+from pathlib import Path
 from reviewpulse.models.bpr import BPRModel
 from reviewpulse.models.pop import PopModel
 from reviewpulse.ranking import ItemSpace, rank
-m = BPRModel.load(sys.argv[1])
-pop = PopModel.load(sys.argv[1] + "/pop.json")
-space = ItemSpace.from_items(m.item_index)
+d = Path(sys.argv[1])
+pop = PopModel.load(d / "pop.json")
+space = ItemSpace.from_items(pop.scores)
+m = BPRModel.load_run(d, space.items)
 out = {}
 for user in json.loads(sys.argv[2]):
     r = rank(m, user, [], space, pop, k=10)
@@ -163,7 +171,7 @@ print(json.dumps(out))
 
 
 def test_rec_t03_save_load_new_process_same_top10(golden, tmp_path):
-    model, _ = _fit(golden)
+    model = _fit(golden)
     pop = PopModel.fit(golden["frames"]["train"])
     model.save(tmp_path)
     pop.save(tmp_path)
@@ -183,19 +191,39 @@ def test_rec_t03_save_load_new_process_same_top10(golden, tmp_path):
     assert expected["key-unknown"][2] is True
 
 
-def test_bpr_load_rejects_mapping_shape_mismatch(golden, tmp_path):
-    model, _ = _fit(golden)
+def test_bpr_load_run_rejects_swapped_rows(golden, tmp_path):
+    """Same keys, same indices 0..n-1, but two items point at each other's row."""
+    model = _fit(golden)
     model.save(tmp_path)
-    items = json.loads((tmp_path / "item_mapping.json").read_text())
-    items["synthetic-item-z"] = len(items)
-    (tmp_path / "item_mapping.json").write_text(json.dumps(items))
-    with pytest.raises(BPRError, match="shape"):
-        BPRModel.load(tmp_path)
+    items = sorted(model.item_index)
+    BPRModel.load_run(tmp_path, items)
+    mapping = json.loads((tmp_path / "item_mapping.json").read_text())
+    a, b = items[:2]
+    mapping[a], mapping[b] = mapping[b], mapping[a]
+    (tmp_path / "item_mapping.json").write_text(json.dumps(mapping))
+    with pytest.raises(BPRError, match="row order"):
+        BPRModel.load_run(tmp_path, items)
 
 
-def test_bpr_load_rejects_missing_file(tmp_path):
+def test_bpr_load_rejects_wrong_shapes(golden, tmp_path):
+    model = _fit(golden)
+    model.save(tmp_path)
+    with pytest.raises(BPRError, match="item embedding shape"):
+        BPRModel.load(tmp_path / "model.pt", [*model.item_index, "one-more-item"])
+    with pytest.raises(BPRError, match="user embedding shape"):
+        BPRModel(["k"], list(model.item_index), model.P, model.Q)
+    with pytest.raises(BPRError, match="item embedding shape"):
+        BPRModel(list(model.user_index), list(model.item_index), model.P, model.Q[:, :4])
+    with pytest.raises(BPRError, match="duplicate"):
+        BPRModel(["k", "k", "l"], list(model.item_index), model.P, model.Q)
+
+
+def test_bpr_load_rejects_missing_or_corrupt_file(tmp_path):
     with pytest.raises(BPRError):
-        BPRModel.load(tmp_path)
+        BPRModel.load(tmp_path / "model.pt", ["a"])
+    (tmp_path / "model.pt").write_bytes(b"not a torch file")
+    with pytest.raises(BPRError):
+        BPRModel.load(tmp_path / "model.pt", ["a"])
 
 
 # --- REC-T06: NaN / Inf scores raise ------------------------------------------
@@ -203,7 +231,7 @@ def test_bpr_load_rejects_missing_file(tmp_path):
 
 @pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf])
 def test_rec_t06_non_finite_scores_raise(golden, bad):
-    model, _ = _fit(golden)
+    model = _fit(golden)
     pop = PopModel.fit(golden["frames"]["train"])
     model.Q[model.item_index[ITEM + "c"], 0] = bad
     space = ItemSpace.from_items(model.item_index)
@@ -226,7 +254,7 @@ def test_bpr_config_rejects_invalid_values(kwargs):
 
 
 def test_score_items_fast_path_matches_reordered_items(golden):
-    model, _ = _fit(golden)
+    model = _fit(golden)
     items = tuple(sorted(model.item_index))
     shuffled = tuple(reversed(items))
     u = "key-synthetic-u1"
@@ -234,5 +262,7 @@ def test_score_items_fast_path_matches_reordered_items(golden):
     slow = model.score_items(u, shuffled)
     np.testing.assert_allclose(fast, slow[::-1], rtol=1e-6)
     np.testing.assert_allclose(fast, model.Q @ model.P[model.user_index[u]], rtol=1e-6)
-    with pytest.raises(BPRError, match="not in the BPR item mapping"):
+    subset = (items[2], items[0])  # scores follow the given order
+    np.testing.assert_allclose(model.score_items(u, subset), [fast[2], fast[0]], rtol=1e-6)
+    with pytest.raises(BPRError, match="not a BPR item"):
         model.score_items(u, ("unknown-item",))

@@ -7,13 +7,8 @@ import json
 import os
 import uuid
 from collections.abc import Iterable
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-
-import pandas as pd
-import pyarrow as pa
-import pyarrow.parquet as pq
 
 
 def sha256_file(path: str | Path) -> str:
@@ -33,24 +28,17 @@ def sha256_lines(lines: Iterable[str]) -> str:
     return h.hexdigest()
 
 
-def utc_now_iso() -> str:
-    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+def sha256_json(obj: Any) -> str:
+    """Hash of the canonical JSON form (sorted keys, no spaces, ASCII, no NaN)."""
+    text = json.dumps(
+        obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+    )
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def _tmp_path(path: Path) -> Path:
-    # unique per writer so concurrent writers never share a temp file
+def tmp_path(path: Path) -> Path:
+    # same directory (so the final step is atomic), unique per writer
     return path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-
-
-def write_parquet_atomic(df: pd.DataFrame, path: str | Path, schema: pa.Schema) -> None:
-    """Write a parquet file whose bytes depend only on the data and pyarrow version."""
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    table = pa.Table.from_pandas(df, schema=schema, preserve_index=False)
-    table = table.replace_schema_metadata(None)
-    tmp = _tmp_path(path)
-    pq.write_table(table, tmp, compression="zstd", write_statistics=True)
-    os.replace(tmp, path)
 
 
 def write_text_lf(path: str | Path, text: str) -> None:
@@ -58,9 +46,31 @@ def write_text_lf(path: str | Path, text: str) -> None:
     Path(path).write_text(text, encoding="utf-8", newline="\n")
 
 
-def write_json_atomic(obj: Any, path: str | Path) -> None:
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = _tmp_path(path)
-    write_text_lf(tmp, json.dumps(obj, indent=2, sort_keys=True) + "\n")
+def pretty_json(obj: Any) -> str:
+    return json.dumps(obj, indent=2, sort_keys=True) + "\n"
+
+
+def write_json_atomic(obj: Any, path: Path) -> None:
+    """Write JSON, replacing an existing file in one step."""
+    tmp = tmp_path(path)
+    write_text_lf(tmp, pretty_json(obj))
     os.replace(tmp, path)
+
+
+def publish_exclusive(tmp: Path, path: Path) -> None:
+    """Move a finished temp file to `path`; FileExistsError if someone was first.
+
+    A hard link is created atomically and never overwrites, on POSIX and on NTFS.
+    """
+    try:
+        os.link(tmp, path)
+    finally:
+        tmp.unlink()
+
+
+def write_json_exclusive(obj: Any, path: Path) -> None:
+    """Write JSON that may be created only once, even with concurrent writers."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = tmp_path(path)
+    write_text_lf(tmp, pretty_json(obj))
+    publish_exclusive(tmp, path)

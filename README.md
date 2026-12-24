@@ -54,6 +54,8 @@ Key design points:
 - **The service runs exactly one known release.** The champion is loaded once at startup; there is no hot swap.
 - **No raw user ids in runs, releases or events.** Users are keyed by `HMAC-SHA256(RP_USER_KEY, user_id)` in runs and releases; events hold no user identifier at all. The git-ignored window files under `data/` are the only place with raw ids.
 
+Details: [docs/design.md](docs/design.md) (evaluation protocol, gate, promotion, monitoring).
+
 ## Quick start (synthetic data, no download)
 
 Requirements: Python 3.11, Git, bash (Git Bash on Windows) and curl.

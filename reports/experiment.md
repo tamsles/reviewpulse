@@ -82,15 +82,15 @@ Hand-written PyTorch BPR with SparseAdam, batch 4096, seed 42, up to 50 epochs, 
 |---|---|---|---|---|---|---|---|---|
 | `9c62b80a` | 64 | 5e-3 | 1e-4 | 5 / 10 | 51 | **0.004583** | 0.008718 | 0.02637 |
 | `a8c39510` | 64 | 5e-3 | 1e-5 | 5 / 10 | 50 | 0.004583 | 0.008718 | 0.02616 |
-| `10eb40cd` | 32 | 5e-3 | 1e-5 | 5 / 10 | 42 | 0.003718 | 0.007540 | 0.02114 |
-| `5f3a09b5` | 32 | 5e-3 | 1e-4 | 5 / 10 | 42 | 0.003718 | 0.007540 | 0.02131 |
-| `b7956693` | 64 | 1e-3 | 1e-5 | 1 / 6 | 34 | 0.002960 | 0.005660 | 0.15109 |
-| `21969b00` | 64 | 1e-3 | 1e-4 | 1 / 6 | 34 | 0.002960 | 0.005660 | 0.15109 |
-| `6ecbf9b8` | 32 | 1e-3 | 1e-5 | 1 / 6 | 33 | 0.002960 | 0.005660 | 0.12428 |
-| `9d81c4c8` | 32 | 1e-3 | 1e-4 | 1 / 6 | 30 | 0.002960 | 0.005660 | 0.12430 |
+| `10eb40cd` | 32 | 5e-3 | 1e-5 | 5 / 10 | 42 | 0.003725 | 0.007540 | 0.02114 |
+| `5f3a09b5` | 32 | 5e-3 | 1e-4 | 5 / 10 | 42 | 0.003716 | 0.007540 | 0.02131 |
+| `b7956693` | 64 | 1e-3 | 1e-5 | 1 / 6 | 34 | 0.002964 | 0.005655 | 0.15109 |
+| `21969b00` | 64 | 1e-3 | 1e-4 | 1 / 6 | 34 | 0.002964 | 0.005655 | 0.15109 |
+| `6ecbf9b8` | 32 | 1e-3 | 1e-5 | 1 / 6 | 33 | 0.002964 | 0.005655 | 0.12428 |
+| `9d81c4c8` | 32 | 1e-3 | 1e-4 | 1 / 6 | 30 | 0.002964 | 0.005655 | 0.12430 |
 
 - **Selection rule**: highest validation NDCG@10 wins. `9c62b80a` and `a8c39510` have identical NDCG and Recall, so the tie is broken by higher coverage.
-- **The four lr=1e-3 configs never started learning**: over 6 epochs the loss only went from 0.694 to 0.669 and validation NDCG did not move, so patience 5 stopped them. Broken down, the 0.002960 comes **entirely from the 377 users on the Pop fallback**; users the model knows contribute almost nothing. In other words, these BPR models were equivalent to random when they were stopped.
+- **The four lr=1e-3 configs never started learning**: over 6 epochs the loss only went from 0.694 to 0.669 and validation NDCG did not move, so patience 5 stopped them. Broken down, the 0.002964 comes **entirely from the 377 users on the Pop fallback**; users the model knows contribute almost nothing. In other words, these BPR models were equivalent to random when they were stopped.
 - **The four lr=5e-3 configs** peak at epoch 5. After that the loss keeps falling while validation drops: overfitting.
 - Per-user breakdown (validation, selected BPR): on the 1,745 users BPR knows, NDCG is 0.00197 for BPR and 0.00663 for Pop. On the 377 fallback users the two are identical.
 - Paired comparison (validation): BPR - Pop = -0.00383, paired standard error 0.00129, 95% CI from 2,000 bootstrap samples [-0.00645, -0.00149]. Pop's NDCG standard error is 0.00153. The expected NDCG of a random ranking (|rel|=1) is about 0.000051.

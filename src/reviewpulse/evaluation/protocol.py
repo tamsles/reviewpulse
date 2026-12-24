@@ -1,10 +1,10 @@
-"""Evaluation protocol (split.yaml `evaluation` section) validation and hashing."""
+"""Validation of the evaluation protocol (split.yaml `evaluation` section)."""
 
 from __future__ import annotations
 
-import hashlib
-import json
 from typing import Any
+
+from reviewpulse import ReviewPulseError
 
 # The evaluator implements exactly these policies (ADR-0007 / spec 02).
 # A config that claims anything else is rejected instead of silently ignored.
@@ -21,20 +21,12 @@ IMPLEMENTED_POLICIES = {
 }
 
 
-class ProtocolError(ValueError):
+class ProtocolError(ReviewPulseError):
     """Raised when the evaluation protocol config is invalid or unsupported."""
 
 
-def canonical_json(obj: Any) -> str:
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-
-
-def protocol_sha256(protocol: dict[str, Any]) -> str:
-    return hashlib.sha256(canonical_json(protocol).encode("utf-8")).hexdigest()
-
-
-def validate_protocol(protocol: dict[str, Any]) -> int:
-    """Check the protocol is one this evaluator implements; return top-k."""
+def validate_protocol(protocol: dict[str, Any]) -> None:
+    """Refuse a protocol that this evaluator does not implement."""
     for key, expected in IMPLEMENTED_POLICIES.items():
         if protocol.get(key) != expected:
             raise ProtocolError(
@@ -42,7 +34,5 @@ def validate_protocol(protocol: dict[str, Any]) -> int:
             )
     if not protocol.get("protocol_version"):
         raise ProtocolError("evaluation.protocol_version is required")
-    topk = protocol.get("topk")
-    if topk != 10:
+    if protocol.get("topk") != 10:
         raise ProtocolError("evaluation.topk must be 10 (metrics are reported @10)")
-    return topk

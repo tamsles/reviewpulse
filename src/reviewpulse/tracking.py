@@ -1,4 +1,4 @@
-"""Thin MLflow wrapper: tracking URI under RP_HOME, git provenance (spec 03, MODEL-04)."""
+"""Thin MLflow wrapper: tracking URI under RP_HOME, run download, git provenance."""
 
 from __future__ import annotations
 
@@ -10,22 +10,43 @@ os.environ.setdefault("MLFLOW_DISABLE_AGENT_HINT", "1")
 
 import mlflow  # noqa: E402
 
-from reviewpulse import paths  # noqa: E402
+from reviewpulse import ReviewPulseError, paths  # noqa: E402
 
 # src/reviewpulse/tracking.py -> repository root of an editable checkout
 CODE_ROOT = Path(__file__).resolve().parents[2]
+VAL_PREFIX = "rec/val/"  # prefix of the validation metrics of a run
 
 
-def configure(experiment: str) -> str:
+class TrackingError(ReviewPulseError):
+    """Raised when an MLflow run cannot be read."""
+
+
+def _use_tracking_uri() -> None:
+    default = f"sqlite:///{(paths.rp_home() / 'mlflow.db').as_posix()}"
+    mlflow.set_tracking_uri(os.environ.get("MLFLOW_TRACKING_URI") or default)
+
+
+def configure(experiment: str) -> None:
     """Point MLflow at RP_HOME (unless MLFLOW_TRACKING_URI is set) and select experiment."""
-    home = paths.rp_home()
-    uri = os.environ.get("MLFLOW_TRACKING_URI") or f"sqlite:///{(home / 'mlflow.db').as_posix()}"
-    mlflow.set_tracking_uri(uri)
+    _use_tracking_uri()
     if mlflow.get_experiment_by_name(experiment) is None:
-        artifacts = Path(os.environ.get("RP_MLRUNS_DIR", home / "mlruns"))
+        artifacts = Path(os.environ.get("RP_MLRUNS_DIR", paths.rp_home() / "mlruns"))
         mlflow.create_experiment(experiment, artifact_location=artifacts.resolve().as_uri())
     mlflow.set_experiment(experiment)
-    return uri
+
+
+def fetch_run(run_id: str, dst: str) -> tuple[dict[str, str], dict[str, float], Path]:
+    """Params, metrics and downloaded artifact directory of one run.
+
+    The caller owns `dst` (a temporary directory) and decides what the run may be used for.
+    """
+    _use_tracking_uri()
+    try:
+        run = mlflow.get_run(run_id)
+        artifacts = mlflow.artifacts.download_artifacts(run_id=run_id, dst_path=dst)
+    except Exception as exc:  # mlflow raises its own exception types
+        raise TrackingError(f"MLflow run {run_id} not found or unreadable: {exc}") from exc
+    return dict(run.data.params), dict(run.data.metrics), Path(artifacts)
 
 
 def git_info(cwd: Path | None = None) -> dict[str, str]:

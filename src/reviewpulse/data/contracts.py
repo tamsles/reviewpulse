@@ -1,8 +1,9 @@
-"""Data contracts for raw reviews and the normalized interaction table (spec 01)."""
+"""Data contract for raw reviews (spec 01): source.yaml parsing and record validation."""
 
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -10,19 +11,10 @@ from typing import Any
 import pandas as pd
 import yaml
 
-SOURCE_NAME = "amazon_review"
+from reviewpulse import ReviewPulseError
+
 TIMESTAMP_UNITS = ("ms", "s")
 REQUIRED_RAW_FIELDS = ("user_id", "item_id", "rating", "timestamp")
-NORMALIZED_COLUMNS = (
-    "interaction_id",
-    "user_id",
-    "item_id",
-    "event_time_utc",
-    "rating",
-    "is_positive",
-    "source",
-    "source_snapshot_id",
-)
 # Converted times outside this window almost always mean a wrong timestamp unit.
 MIN_EVENT_TIME = pd.Timestamp("1995-01-01", tz="UTC")
 MAX_EVENT_TIME = pd.Timestamp("2100-01-01", tz="UTC")
@@ -30,20 +22,16 @@ RATING_MIN = 1.0
 RATING_MAX = 5.0
 
 
-class DataContractError(ValueError):
+class DataContractError(ReviewPulseError):
     """Raised when raw data or configuration violates the data contract."""
 
 
 @dataclass(frozen=True)
 class SourceConfig:
-    category: str
-    source_url: str
     raw_path: str
     field_mapping: dict[str, str]
     timestamp_unit: str
     positive_rating_threshold: float
-    license_review_status: str
-    processed_dir: str = "data/processed"
 
 
 def _require(mapping: dict[str, Any], key: str, where: str) -> Any:
@@ -65,16 +53,11 @@ def parse_source_config(raw: dict[str, Any]) -> SourceConfig:
     threshold = float(_require(src, "positive_rating_threshold", "source"))
     if not RATING_MIN <= threshold <= RATING_MAX:
         raise DataContractError("positive_rating_threshold must be within [1, 5]")
-    output = raw.get("output") or {}
     return SourceConfig(
-        category=str(_require(src, "category", "source")),
-        source_url=str(_require(src, "source_url", "source")),
         raw_path=str(_require(src, "raw_path", "source")),
         field_mapping={k: str(v) for k, v in mapping.items()},
         timestamp_unit=unit,
         positive_rating_threshold=threshold,
-        license_review_status=str(_require(src, "license_review_status", "source")),
-        processed_dir=str(output.get("processed_dir", "data/processed")),
     )
 
 
@@ -97,7 +80,7 @@ def _is_valid_timestamp(v: Any) -> bool:
     return isinstance(v, float) and math.isfinite(v) and v.is_integer()
 
 
-def validate_raw_records(records: list[dict[str, Any]], cfg: SourceConfig) -> pd.DataFrame:
+def validate_raw_records(records: Iterable[dict[str, Any]], cfg: SourceConfig) -> pd.DataFrame:
     """Validate mapped raw records and return a typed frame.
 
     Any invalid row fails the whole batch (no partial output).
@@ -126,7 +109,7 @@ def validate_raw_records(records: list[dict[str, Any]], cfg: SourceConfig) -> pd
         ratings.append(float(rating))
         stamps.append(int(ts))
 
-    if not records:
+    if not users:
         raise DataContractError("no records")
     try:
         times = pd.to_datetime(pd.Series(stamps, dtype="int64"), unit=cfg.timestamp_unit, utc=True)

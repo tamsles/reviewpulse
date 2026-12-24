@@ -1,169 +1,209 @@
-"""T07: `reviewpulse train` + MLflow logging on the synthetic fixture."""
+"""T07: `reviewpulse train` + MLflow logging on the synthetic fixture (task T4)."""
 
 import json
-import shutil
 from pathlib import Path
 
-import jsonschema
+import numpy as np
+import pandas as pd
 import pytest
 import yaml
 
-from conftest import FIXTURES
-from reviewpulse import cli
+import reviewpulse.data.split as split_mod
+import reviewpulse.train as train_mod
+from conftest import FAKE_KEY, make_home
+from reviewpulse import cli, tracking
+from reviewpulse.data.contracts import DataContractError
+from reviewpulse.data.split import read_window
+from reviewpulse.evaluation.evaluator import build_context, evaluate
+from reviewpulse.keys import UserKeyer
+from reviewpulse.models.bpr import BPRModel
+from reviewpulse.models.pop import PopModel
+from reviewpulse.release.package import PackageError, package
+from reviewpulse.train import load_train_settings, train
 
-FAKE_KEY = "test-only-secret-0123456789abcdef"
-SCHEMA = json.loads(
-    (Path(__file__).parents[1] / "docs/schemas/evaluation-manifest.v1.2.schema.json").read_text(
-        encoding="utf-8"
+METRICS = ("ndcg_at_10", "recall_at_10", "coverage_at_10", "valid_user_count")
+
+
+def _settings(env):
+    return load_train_settings(env["home"] / "configs" / "train.yaml")
+
+
+def _artifact_names(path: Path) -> set[str]:
+    return {f.name for f in path.iterdir()}
+
+
+def test_pop_run_logged(home_env, tmp_path):
+    params, metrics, artifacts = tracking.fetch_run(home_env["pop_run"], str(tmp_path / "run"))
+    assert set(params) == {
+        "model_kind",
+        "split_sha256",
+        "protocol_sha256",
+        "ground_truth_sha256",
+        "user_key_id",
+        "git_commit",
+        "git_dirty",
+    }
+    assert params["model_kind"] == "Pop" and params["git_dirty"] == "false"
+    assert set(metrics) == {f"rec/val/{m}" for m in METRICS}
+    assert metrics["rec/val/ndcg_at_10"] == pytest.approx(1.0)  # golden
+    assert _artifact_names(artifacts) == {"pop.json"}
+
+
+def test_bpr_run_logged(home_env, tmp_path):
+    params, metrics, artifacts = tracking.fetch_run(home_env["bpr_run"], str(tmp_path / "run"))
+    assert (params["dim"], params["lr"], params["reg"]) == ("64", "0.001", "0.0001")
+    assert (params["max_epochs"], params["seed"]) == ("2", "42")
+    assert metrics["rec/val/pop_ndcg_at_10"] == pytest.approx(1.0)
+    assert _artifact_names(artifacts) == {"model.pt", "item_mapping.json", "pop.json"}
+    curve = tracking.mlflow.MlflowClient().get_metric_history(
+        home_env["bpr_run"], "rec/val/epoch_ndcg_at_10"
     )
-)
+    assert [m.step for m in curve] == [1, 2]
+    assert max(m.value for m in curve) == metrics["rec/val/ndcg_at_10"]
 
 
-def _setup_home(home: Path, source_dict: dict) -> None:
-    (home / "configs").mkdir(parents=True)
-    shutil.copy(FIXTURES / "synthetic_reviews.jsonl", home / "raw.jsonl")
-    source_dict["source"]["raw_path"] = "raw.jsonl"
-    (home / "configs" / "source.yaml").write_text(yaml.safe_dump(source_dict))
-    shutil.copy(FIXTURES / "split.yaml", home / "configs" / "split.yaml")
-    shutil.copy(FIXTURES / "train.yaml", home / "configs" / "train.yaml")
+def test_runs_are_comparable(home_env, tmp_path):
+    a, _, _ = tracking.fetch_run(home_env["pop_run"], str(tmp_path / "a"))
+    b, _, _ = tracking.fetch_run(home_env["bpr_run"], str(tmp_path / "b"))
+    for key in ("split_sha256", "protocol_sha256", "ground_truth_sha256"):  # C-03
+        assert a[key] == b[key]
 
 
-@pytest.fixture(scope="module")
-def trained(tmp_path_factory):
-    """prepare -> split -> train Pop -> train BPR once for the whole module."""
-    mp = pytest.MonkeyPatch()
-    home = tmp_path_factory.mktemp("home")
-    source = yaml.safe_load((FIXTURES / "source.yaml").read_text(encoding="utf-8"))
-    _setup_home(home, source)
-    mp.setenv("RP_HOME", str(home))
-    mp.setenv("RP_USER_KEY", FAKE_KEY)
-    mp.setenv("MLFLOW_TRACKING_URI", f"sqlite:///{(home / 'mlflow.db').as_posix()}")
-    mp.setenv("RP_MLRUNS_DIR", str(home / "mlruns"))
-    assert cli.main(["data", "prepare", "--source", "configs/source.yaml"]) == 0
-    assert cli.main(["data", "split", "--split", "configs/split.yaml"]) == 0
-
-    from reviewpulse.train import train
-
-    pop = train("Pop", "configs/split.yaml", "configs/train.yaml")
-    bpr = train("BPR", "configs/split.yaml", "configs/train.yaml")
-    yield {"home": home, "pop": pop, "bpr": bpr}
-    mp.undo()
+def test_c09_no_raw_user_ids_in_runs(home_env, tmp_path):
+    for run in ("pop_run", "bpr_run"):
+        params, _, artifacts = tracking.fetch_run(home_env[run], str(tmp_path / run))
+        for f in artifacts.iterdir():
+            assert b"synthetic-u" not in f.read_bytes(), f.name
+        assert not any("synthetic-u" in v for v in params.values())
 
 
-def _run(run_id):
-    import mlflow
-
-    return mlflow.get_run(run_id)
+# --- T4: shared baseline, recoverable runs ----------------------------------------
 
 
-def _artifact_dir(run) -> Path:
-    from urllib.parse import unquote, urlparse
+def test_grid_prepares_the_baseline_once_and_never_reads_test(home_env, tmp_path, monkeypatch):
+    calls = {"pop_fit": 0, "context": 0, "eval_pop": 0, "eval_bpr": 0}
+    windows = []
+    real_fit, real_context, real_eval = PopModel.fit, build_context, evaluate
+    real_read = split_mod.read_window
 
-    uri = urlparse(run.info.artifact_uri)
-    path = unquote(uri.path)
-    if len(path) > 2 and path[0] == "/" and path[2] == ":":  # windows: /C:/...
-        path = path[1:]
-    return Path(path)
+    def count_fit(frame):
+        calls["pop_fit"] += 1
+        return real_fit(frame)
 
+    def count_context(*args):
+        calls["context"] += 1
+        return real_context(*args)
 
-def test_pop_run_logged(trained):
-    (res,) = trained["pop"]
-    run = _run(res["run_id"])
-    p = run.data.params
-    assert p["model_kind"] == "Pop"
-    for key in ("seed", "split_sha256", "protocol_sha256", "normalized_sha256", "git_commit"):
-        assert p[key]
-    assert p["git_dirty"] in ("true", "false")
-    assert run.data.metrics["rec/val/ndcg_at_10"] == pytest.approx(1.0)  # golden
-    assert "train_seconds" in run.data.metrics
-    files = {f.name for f in _artifact_dir(run).iterdir()}
-    assert {"pop.json", "item_mapping.json", "user_mapping.json", "evaluation.json"} <= files
+    def count_eval(ctx, model, fallback):
+        calls["eval_pop" if isinstance(model, PopModel) else "eval_bpr"] += 1
+        return real_eval(ctx, model, fallback)
 
+    def record_read(split_dir, name):
+        windows.append(name)
+        return real_read(split_dir, name)
 
-def test_bpr_run_logged(trained):
-    (res,) = trained["bpr"]
-    run = _run(res["run_id"])
-    p = run.data.params
-    assert p["model_kind"] == "BPR"
-    assert (p["dim"], p["lr"], p["reg"]) == ("64", "0.001", "0.0001")
-    assert p["max_epochs"] == "2"
-    m = run.data.metrics
-    assert 0.0 <= m["rec/val/ndcg_at_10"] <= 1.0
-    assert m["epochs_run"] == 2
-    files = {f.name for f in _artifact_dir(run).iterdir()}
-    assert {
-        "model.pt",
-        "item_mapping.json",
-        "user_mapping.json",
-        "pop.json",
-        "evaluation.json",
-    } <= files
+    monkeypatch.setattr(PopModel, "fit", count_fit)
+    monkeypatch.setattr(train_mod, "build_context", count_context)
+    monkeypatch.setattr(train_mod, "evaluate", count_eval)
+    monkeypatch.setattr(train_mod, "read_window", record_read)
+    (home_env["split_dir"] / "test.parquet").unlink()  # training must not need it
+
+    run_ids = train("BPR", home_env["split_dir"], _settings(home_env), grid=True)
+    assert len(set(run_ids)) == 8
+    # per config: 2 epochs + 1 full evaluation of the best weights
+    assert calls == {"pop_fit": 1, "context": 1, "eval_pop": 1, "eval_bpr": 8 * 3}
+    assert windows == ["train", "valid"]
 
 
-def test_evaluation_artifacts_match_schema_and_hashes(trained):
-    (pop,) = trained["pop"]
-    (bpr,) = trained["bpr"]
-    evs = []
-    for res in (pop, bpr):
-        d = _artifact_dir(_run(res["run_id"]))
-        ev = json.loads((d / "evaluation.json").read_text(encoding="utf-8"))
-        jsonschema.validate(ev, SCHEMA)
-        assert ev["run_id"] == res["run_id"]
-        evs.append(ev)
-    # C-03: same split, protocol and ground truth for both models
-    for key in ("split_sha256", "protocol_sha256", "ground_truth_sha256"):
-        assert evs[0][key] == evs[1][key]
-
-
-def test_c09_no_raw_user_ids_in_artifacts(trained):
-    for res in trained["pop"] + trained["bpr"]:
-        run = _run(res["run_id"])
-        for f in _artifact_dir(run).iterdir():
-            if f.suffix == ".json":
-                assert "synthetic-u" not in f.read_text(encoding="utf-8"), f.name
-        assert not any("synthetic-u" in str(v) for v in run.data.params.values())
-    (bpr,) = trained["bpr"]
-    users = json.loads((_artifact_dir(_run(bpr["run_id"])) / "user_mapping.json").read_text())
-    assert all(len(k) == 64 for k in users)  # HMAC-SHA256 hex keys
+def test_each_run_can_be_reloaded_and_rescored(home_env, tmp_path):
+    split_dir = home_env["split_dir"]
+    train_df, valid = read_window(split_dir, "train"), read_window(split_dir, "valid")
+    protocol = split_mod.read_manifest(split_dir)["evaluation"]
+    ctx = build_context(train_df, valid, protocol, UserKeyer.from_env())
+    for run in ("pop_run", "bpr_run"):
+        _, metrics, artifacts = tracking.fetch_run(home_env[run], str(tmp_path / run))
+        pop = PopModel.load(artifacts / "pop.json")
+        model = pop if run == "pop_run" else BPRModel.load_run(artifacts, sorted(pop.scores))
+        assert evaluate(ctx, model, pop) == {m: metrics[f"rec/val/{m}"] for m in METRICS}
 
 
 # --- failure paths --------------------------------------------------------------
 
 
-def test_train_requires_user_key(trained, monkeypatch, capsys):
-    monkeypatch.delenv("RP_USER_KEY")
-    assert cli.main(["train", "--model", "Pop"]) == 1
-    assert "RP_USER_KEY" in capsys.readouterr().err
+@pytest.mark.parametrize("name", ["train", "valid"])
+def test_flipped_label_stops_training_and_packaging(home_env, name):
+    """T3 regression: the old manifest only tracked ids, so this used to be accepted."""
+    path = home_env["split_dir"] / f"{name}.parquet"
+    df = pd.read_parquet(path)
+    df.loc[0, "is_positive"] = not df.loc[0, "is_positive"]
+    df.to_parquet(path, index=False)
+    with pytest.raises(DataContractError, match="does not match its manifest"):
+        train("Pop", home_env["split_dir"], _settings(home_env))
+    if name == "train":
+        with pytest.raises(DataContractError, match="does not match its manifest"):
+            package(home_env["pop_run"], home_env["split_dir"])
 
 
-def test_train_rejects_short_user_key(trained, monkeypatch):
+def test_fetch_run_errors_and_foreign_runs(home_env, tmp_path):
+    with pytest.raises(tracking.TrackingError, match="not found"):
+        tracking.fetch_run("0" * 32, str(tmp_path))
+    mlflow = tracking.mlflow
+    tracking.configure("something-else")
+    with mlflow.start_run() as run:
+        mlflow.log_param("note", "not a reviewpulse run")
+        mlflow.log_dict({}, "x.json")
+    with pytest.raises(PackageError, match="unknown model_kind"):
+        package(run.info.run_id, home_env["split_dir"])
+
+
+def test_train_requires_a_usable_user_key(home_env, monkeypatch, capsys):
     monkeypatch.setenv("RP_USER_KEY", "short")
     assert cli.main(["train", "--model", "Pop"]) == 1
+    monkeypatch.delenv("RP_USER_KEY")
+    assert cli.main(["train", "--model", "Pop"]) == 1
+    assert "RP_USER_KEY is not set" in capsys.readouterr().err
 
 
-def test_train_requires_split(tmp_path, monkeypatch, capsys):
-    shutil.copytree(FIXTURES, tmp_path / "configs")
-    monkeypatch.setenv("RP_HOME", str(tmp_path))
+def test_train_requires_prepared_windows(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("RP_HOME", str(make_home(tmp_path / "home")))
     monkeypatch.setenv("RP_USER_KEY", FAKE_KEY)
     assert cli.main(["train", "--model", "Pop"]) == 1
     assert "split manifest not found" in capsys.readouterr().err
 
 
-def test_train_rejects_split_config_changed_after_split(trained, monkeypatch, capsys):
-    home = trained["home"]
-    changed = yaml.safe_load((home / "configs" / "split.yaml").read_text())
+def test_train_rejects_split_config_changed_after_prepare(home_env, capsys):
+    configs = home_env["home"] / "configs"
+    changed = yaml.safe_load((configs / "split.yaml").read_text())
     changed["temporal_split"]["train_end"] = "2022-12-01T00:00:00Z"
-    (home / "configs" / "split2.yaml").write_text(yaml.safe_dump(changed))
+    (configs / "split2.yaml").write_text(yaml.safe_dump(changed))
     assert cli.main(["train", "--model", "Pop", "--split", "configs/split2.yaml"]) == 1
     assert "re-run" in capsys.readouterr().err
 
 
-def test_grid_only_for_bpr_and_capped(trained, monkeypatch, capsys):
+def test_grid_only_for_bpr_and_capped(home_env, capsys):
     assert cli.main(["train", "--model", "Pop", "--grid"]) == 1
-    home = trained["home"]
-    cfg = yaml.safe_load((home / "configs" / "train.yaml").read_text())
+    configs = home_env["home"] / "configs"
+    cfg = yaml.safe_load((configs / "train.yaml").read_text())
     cfg["bpr"]["grid"]["dim"] = [8, 16, 32]
-    (home / "configs" / "big.yaml").write_text(yaml.safe_dump(cfg))
+    (configs / "big.yaml").write_text(yaml.safe_dump(cfg))
     argv = ["train", "--model", "BPR", "--grid", "--train-config", "configs/big.yaml"]
     assert cli.main(argv) == 1
     assert "max 8" in capsys.readouterr().err
+
+
+def test_cli_train_prints_run_ids_only_on_stdout(home_env, capsys):
+    assert cli.main(["train", "--model", "BPR"]) == 0
+    captured = capsys.readouterr()
+    (run_id,) = json.loads(captured.out)
+    assert tracking.mlflow.get_run(run_id).data.params["model_kind"] == "BPR"
+
+
+def test_bpr_seed_reproduces_weights(home_env, tmp_path):
+    (again,) = train("BPR", home_env["split_dir"], _settings(home_env))
+    models = []
+    for i, run_id in enumerate((home_env["bpr_run"], again)):
+        _, _, artifacts = tracking.fetch_run(run_id, str(tmp_path / str(i)))
+        pop = PopModel.load(artifacts / "pop.json")
+        models.append(BPRModel.load_run(artifacts, sorted(pop.scores)))
+    np.testing.assert_array_equal(models[0].P, models[1].P)
+    np.testing.assert_array_equal(models[0].Q, models[1].Q)

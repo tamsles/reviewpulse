@@ -2,17 +2,20 @@
 
 import importlib
 import json
+import sqlite3
 import sys
 import uuid
 
 import pytest
 from fastapi.testclient import TestClient
 
-from conftest import OTHER_KEY, short
-from reviewpulse.registry.champion import promote
+import reviewpulse.serving.app as app_mod
+from conftest import OTHER_KEY, short, train_run
+from reviewpulse.monitoring.events import read_events
+from reviewpulse.registry.champion import _cas, promote
+from reviewpulse.registry.state import registry_path
 from reviewpulse.release.package import package
 from reviewpulse.serving.app import create_app
-from reviewpulse.train import train
 
 
 def _client(**kw):
@@ -26,10 +29,9 @@ def _rec(client, body, **headers):
 @pytest.fixture
 def served(home_env):
     """Home with a promoted Pop champion (A) and a second passing Pop release (B)."""
-    a = package(home_env["pop_run"])["release_id"]
+    a = package(home_env["pop_run"], home_env["split_dir"])
     assert promote(a, 0, execute=True).status == "PROMOTED"
-    (second,) = train("Pop", "configs/split.yaml", "configs/train.yaml")
-    b = package(second["run_id"])["release_id"]
+    b = package(train_run(home_env["home"], "Pop"), home_env["split_dir"])
     return {**home_env, "A": a, "B": b}
 
 
@@ -138,8 +140,23 @@ def test_api_t04_promotion_needs_restart(served):
         assert c.get("/ready").json()["loaded_release_id"] == served["A"]
         body = _rec(c, {"user_id": "synthetic-u1", "top_k": 3}).json()
         assert body["loaded_release_id"] == served["A"]
+        # the event names the release that answered, not the new champion
+        assert read_events()[-1]["loaded_release_id"] == served["A"]
     with _client() as c2:  # "restart"
         assert c2.get("/ready").json()["loaded_release_id"] == served["B"]
+
+
+def test_champion_is_read_and_loaded_once(served, monkeypatch):
+    calls = []
+    for name in ("read_champion", "load_release"):
+        real = getattr(app_mod, name)
+        monkeypatch.setattr(
+            app_mod, name, lambda *a, n=name, real=real: (calls.append(n), real(*a))[1]
+        )
+    with _client() as c:
+        for user in ("synthetic-u1", "synthetic-u2", "nobody"):
+            assert _rec(c, {"user_id": user, "top_k": 3}).status_code == 200
+    assert calls == ["read_champion", "load_release"]
 
 
 # --- API-T05: invalid arguments -> 422 ApiError ---------------------------------------------
@@ -206,12 +223,9 @@ def test_user_id_is_stripped_before_keying(served):
 
 
 def test_api_t07_unknown_user_fallback_with_bpr(home_env):
-    from reviewpulse.registry import champion
-
-    pop = package(home_env["pop_run"])["release_id"]
-    bpr = package(home_env["bpr_run"])["release_id"]
+    bpr = package(home_env["bpr_run"], home_env["split_dir"])
     # put BPR in place directly (it does not pass the gate on this fixture)
-    champion._cas("PROMOTE", bpr, 0, "test", "0" * 64, "PROMOTED")
+    _cas(bpr, 0)
     with _client() as c:
         assert c.get("/ready").json()["loaded_release_id"] == bpr
         known = _rec(c, {"user_id": "synthetic-u1", "top_k": 5}).json()
@@ -219,7 +233,6 @@ def test_api_t07_unknown_user_fallback_with_bpr(home_env):
     assert known["fallback_used"] is False
     assert unknown["fallback_used"] is True
     assert short([i["item_id"] for i in unknown["items"]]) == ["a", "b", "c", "d"]
-    assert pop != bpr
 
 
 # --- load failures: report the reason, never fall back to another release ------------------
@@ -232,6 +245,17 @@ def test_broken_champion_is_bundle_invalid(served):
         assert r.status_code == 503
         assert r.json() == {"ready": False, "loaded_release_id": None, "reason": "BUNDLE_INVALID"}
         _assert_api_error(_rec(c, {"user_id": "synthetic-u1", "top_k": 3}), 503, "MODEL_NOT_READY")
+
+
+def test_broken_registry_is_not_reported_as_no_champion(home_env):
+    registry_path().parent.mkdir(parents=True)
+    conn = sqlite3.connect(registry_path())
+    conn.execute("CREATE TABLE champion (id INTEGER PRIMARY KEY)")
+    conn.close()
+    with _client() as c:
+        assert c.get("/health").status_code == 200
+        r = c.get("/ready")
+        assert r.status_code == 503 and r.json()["reason"] == "REGISTRY_INVALID"
 
 
 def test_wrong_key_is_user_key_unavailable(served, monkeypatch):
@@ -251,7 +275,7 @@ def test_no_candidates_returns_empty_list(served, monkeypatch):
 
 
 def test_internal_error_is_500_api_error(served, monkeypatch):
-    with TestClient(create_app(background_load=False), raise_server_exceptions=False) as c:
+    with _client() as c:
         rel = c.app.state.service.release
 
         def boom(*a, **k):
@@ -261,6 +285,8 @@ def test_internal_error_is_500_api_error(served, monkeypatch):
         resp = _rec(c, {"user_id": "synthetic-u1", "top_k": 3})
     body = _assert_api_error(resp, 500, "INTERNAL_ERROR")
     assert "secret detail" not in json.dumps(body)
+    (event,) = read_events()
+    assert (event["http_status"], event["returned_item_count"]) == (500, None)
 
 
 def test_api_t07_unknown_user_fallback_with_pop_champion(served):
